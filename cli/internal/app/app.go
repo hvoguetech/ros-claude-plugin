@@ -65,6 +65,8 @@ Usage:
   ros-local send --message "…" [--branch B] [--no-push]       hand this repo's work to a cloud agent as a task
   ros-local gateway [setup|off|status] [--global]             call models through ROS: the project's key pays and
                                                               never reaches this machine
+  ros-local attention [--since CURSOR] [--json]               what waits on you, what runs, your notifications
+                                                              (the desktop app's menu bar)
   ros-local version
 
 Called by the plugin (not by hand):
@@ -98,6 +100,8 @@ func (a *App) Run(args []string) int {
 		return a.pickup(rest)
 	case "send":
 		return a.send(rest)
+	case "attention":
+		return a.attention(rest)
 	case "mcp-headers":
 		return a.mcpHeaders(rest)
 	case "model-token":

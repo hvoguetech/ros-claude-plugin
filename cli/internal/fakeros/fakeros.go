@@ -87,6 +87,10 @@ type Server struct {
 	PickupMarks []map[string]any          // POST /v1/local/runs/{id}/pickup bodies (+ "run_id")
 	Tasks       []map[string]any          // POST /v1/local/tasks bodies
 
+	// desktop app menu bar (GET /v1/local/attention)
+	Attention      map[string]any // the answer ("" cursor gets it without events)
+	AttentionCalls []string       // cursors received
+
 	// model gateway (POST /v1/local/model-token)
 	ModelTokenError  string           // "" = succeed; model_access_own | no_provider_key | insufficient_scope
 	ModelTokenBodies []map[string]any // bodies received
@@ -119,6 +123,7 @@ func New() *Server {
 	mux.HandleFunc("POST /v1/local/runs/{id}/pickup", s.auth(s.markPickup))
 	mux.HandleFunc("GET /v1/local/artifacts/{id}", s.auth(s.artifact))
 	mux.HandleFunc("POST /v1/local/tasks", s.auth(s.createTask))
+	mux.HandleFunc("GET /v1/local/attention", s.auth(s.attention))
 	mux.HandleFunc("POST /v1/local/model-token", s.auth(s.modelToken))
 	s.Server = httptest.NewServer(mux)
 	return s
@@ -551,6 +556,21 @@ func (s *Server) artifact(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="workspace.tar.gz"`)
 	w.WriteHeader(200)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	cursor := r.URL.Query().Get("cursor")
+	s.AttentionCalls = append(s.AttentionCalls, cursor)
+	out := map[string]any{"cursor": "2026-12-16T10:00:00Z", "needs_you": 0, "running": 0, "projects": []any{}, "events": []any{}}
+	for k, v := range s.Attention {
+		out[k] = v
+	}
+	if cursor == "" {
+		out["events"] = []any{}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
