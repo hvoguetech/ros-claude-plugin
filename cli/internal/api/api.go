@@ -646,6 +646,26 @@ func (c *Client) CreateTask(ctx context.Context, in *TaskRequest) (*TaskResult, 
 	return &out, nil
 }
 
+// --- desktop app menu bar ------------------------------------------------------------------------------
+
+// Attention is GET /v1/local/attention: counts and, since `cursor`, the person's notifications. Kept as a plain
+// map: `ros-local attention --json` passes the server's answer through to the desktop app unchanged.
+func (c *Client) Attention(ctx context.Context, cursor string) (map[string]any, error) {
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, "/v1/local/attention", q, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	if err := c.doJSON(req, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // --- model gateway ------------------------------------------------------------------------------------
 
 // ModelToken is the answer to POST /v1/local/model-token: a short-lived credential for ROS's model gateway
