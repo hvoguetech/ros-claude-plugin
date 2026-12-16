@@ -41,6 +41,10 @@ func TestAttentionSaysWhyWhenItCannotAnswer(t *testing.T) {
 	if code != 1 || !strings.Contains(out, `"error":"signed_out"`) {
 		t.Fatalf("signed out: %d %q", code, out)
 	}
+	code, out, _ = h.run("", "attention", "--json", "--nope")
+	if code != 1 || !strings.Contains(out, `"error":"unavailable"`) {
+		t.Fatalf("bad flag: %d %q", code, out)
+	}
 	h.signIn(time.Hour)
 	h.srv.LocalAgentDisabled = true
 	code, out, _ = h.run("", "attention", "--json")

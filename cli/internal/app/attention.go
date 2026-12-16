@@ -17,12 +17,18 @@ import (
 //
 // The desktop app calls `ros-local attention --json` so the device's tokens stay with ros-local (spec D4): it never
 // reads them. With --json the answer is always one JSON object on stdout: the server's, plus "ros_url", or
-// {"error": "signed_out" | "local_agent_disabled" | "unavailable", "detail": "…"} with exit code 1.
+// {"error": "signed_out" | "local_agent_disabled" | "no_permission" | "unavailable", "detail": "…"} with exit code
+// 1 — including bad flags, so the app always has something to read.
 func (a *App) attention(args []string) int {
 	fs := a.flags("attention")
 	since := fs.String("since", "", "cursor from the previous answer: only notifications after it (default: none, just counts)")
 	asJSON := fs.Bool("json", false, "machine-readable output (for the desktop app)")
-	if fs.Parse(args) != nil {
+	if err := fs.Parse(args); err != nil {
+		if *asJSON || hasJSONFlag(args) {
+			b, _ := json.Marshal(map[string]string{"error": "unavailable", "detail": err.Error()})
+			fmt.Fprintln(a.Stdout, string(b))
+			return 1
+		}
 		return 2
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -36,8 +42,11 @@ func (a *App) attention(args []string) int {
 		return a.errorf("%s", detail)
 	}
 	cfg, c, err := a.signedInClient(ctx)
-	if errors.Is(err, auth.ErrSignedOut) {
+	switch {
+	case errors.Is(err, auth.ErrSignedOut):
 		return fail("signed_out", "not signed in — run `ros-local login`")
+	case errors.Is(err, auth.ErrLocalAgentDisabled):
+		return fail("local_agent_disabled", auth.LocalAgentDisabledMsg)
 	}
 	if err != nil {
 		return fail("unavailable", err.Error())
@@ -48,8 +57,13 @@ func (a *App) attention(args []string) int {
 		return fail("local_agent_disabled", auth.LocalAgentDisabledMsg)
 	case api.IsStatus(err, 401):
 		return fail("signed_out", "ROS refused this device's sign-in — run `ros-local login`")
+	case api.IsStatus(err, 403):
+		return fail("no_permission", "this sign-in may not read your notifications (it needs local:session) — run `ros-local login`")
 	case err != nil:
 		return fail("unavailable", err.Error())
+	}
+	if out == nil {
+		out = map[string]any{} // a server answering `null`
 	}
 	out["ros_url"] = cfg.URL
 	if *asJSON {
@@ -67,4 +81,13 @@ func (a *App) attention(args []string) int {
 		}
 	}
 	return 0
+}
+
+func hasJSONFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true" {
+			return true
+		}
+	}
+	return false
 }
