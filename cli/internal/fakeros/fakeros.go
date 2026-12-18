@@ -92,9 +92,10 @@ type Server struct {
 	AttentionCalls []string       // cursors received
 
 	// this machine as a runner (/v1/local/runner)
-	Runner      map[string]any // the device's runner; nil = none
-	RunnerImage string
-	RunnerMints int // registrations (each a new token)
+	Runner         map[string]any // the device's runner; nil = none
+	RunnerImage    string
+	RunnerMints    int    // registrations (each a new token)
+	RunnerReplaces string // the last registration's "replaces"
 
 	// model gateway (POST /v1/local/model-token)
 	ModelTokenError  string           // "" = succeed; model_access_own | no_provider_key | insufficient_scope
@@ -587,6 +588,7 @@ func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.RunnerMints++
+	s.RunnerReplaces = body["replaces"]
 	if s.Runner == nil {
 		s.Runner = map[string]any{"id": "0f1e2d3c-aaaa-bbbb-cccc-000000000001", "provider": "runner:0f1e2d3c-aaaa-bbbb-cccc-000000000001",
 			"local_keys": true, "tags": []string{"local"}, "online": true}

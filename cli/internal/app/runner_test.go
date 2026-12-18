@@ -13,9 +13,11 @@ type dockerCall struct {
 	args []string
 }
 
-// fakeDocker plays a running Docker; `state` is the runner container's status ("" = none).
+// fakeDocker plays a running Docker; `state` is the runner container's status ("" = none). The container keeps the
+// ros.runner label it was started with; `boxes` are the run boxes `ps` lists.
 func (h *harness) fakeDocker(state *string) *[]dockerCall {
 	calls := &[]dockerCall{}
+	label := ""
 	h.docker = func(env []string, args ...string) (string, error) {
 		*calls = append(*calls, dockerCall{env, args})
 		switch args[0] {
@@ -25,15 +27,40 @@ func (h *harness) fakeDocker(state *string) *[]dockerCall {
 			if *state == "" {
 				return "", errNoContainer
 			}
+			if strings.Contains(strings.Join(args, " "), "ros.runner") {
+				return label + "\n", nil
+			}
 			return *state + "\n", nil
+		case "ps":
+			return h.boxes, nil
+		case "pull":
+			if h.pullFails {
+				return "", errors.New("docker pull: network unreachable")
+			}
 		case "run":
 			*state = "running"
+			for i, a := range args {
+				if a == "--label" && strings.HasPrefix(args[i+1], "ros.runner=") {
+					label = strings.TrimPrefix(args[i+1], "ros.runner=")
+				}
+			}
 		case "rm":
-			*state = ""
+			if args[len(args)-1] == RunnerContainer {
+				*state = ""
+			}
 		}
 		return "", nil
 	}
 	return calls
+}
+
+func index(calls []dockerCall, cmd string) int {
+	for i := range calls {
+		if calls[i].args[0] == cmd {
+			return i
+		}
+	}
+	return -1
 }
 
 var errNoContainer = errors.New("Error: No such object: ros-runner")
@@ -136,5 +163,102 @@ func TestRunnerUpSaysWhenDockerIsMissingOrSignedOut(t *testing.T) {
 	code, out, _ = h2.run("", "runner", "up", "--json")
 	if code != 1 || !strings.Contains(out, `"error":"signed_out"`) {
 		t.Fatalf("signed out: %d %q", code, out)
+	}
+}
+
+func TestRunnerUpDownloadsBeforeItRegistersAndReplacesTheOldRunner(t *testing.T) {
+	h := newHarness(t)
+	h.signIn(time.Hour)
+	state := ""
+	calls := h.fakeDocker(&state)
+	if code, _, _ := h.run("", "runner", "up"); code != 0 {
+		t.Fatal("first up failed")
+	}
+	first := h.srv.Runner["id"]
+
+	// a failed download: nothing rotated, the running runner is left alone
+	*calls = nil
+	h.pullFails = true
+	if code, _, _ := h.run("", "runner", "up", "--json"); code != 1 || h.srv.RunnerMints != 1 || state != "running" {
+		t.Fatalf("failed pull must leave the runner: mints=%d state=%q", h.srv.RunnerMints, state)
+	}
+	if index(*calls, "rm") != -1 {
+		t.Fatalf("removed the runner before the download worked: %v", *calls)
+	}
+
+	// again: the old container's runner is named for replacement; rm comes before run; only `run` gets secrets
+	h.pullFails = false
+	*calls = nil
+	code, out, _ := h.run("", "runner", "up", "--json")
+	if code != 0 || h.srv.RunnerReplaces != first {
+		t.Fatalf("replaces not sent: %d %q %q", code, h.srv.RunnerReplaces, out)
+	}
+	if index(*calls, "pull") > index(*calls, "rm") || index(*calls, "rm") > index(*calls, "run") {
+		t.Fatalf("order must be pull, rm, run: %v", *calls)
+	}
+	for i, c := range *calls {
+		if c.args[0] != "run" && len(c.env) > 0 {
+			t.Fatalf("call %d (%s) got the secrets' environment", i, c.args[0])
+		}
+	}
+	if strings.Contains(out, "runner-token") {
+		t.Fatalf("the token was printed: %s", out)
+	}
+}
+
+func TestRunnerUpRefusesAnImageThatIsNotAPlainName(t *testing.T) {
+	for _, bad := range []string{"--privileged", "ros-runner", "ghcr.io/x/y z", ""} {
+		h := newHarness(t)
+		h.signIn(time.Hour)
+		h.srv.RunnerImage = bad
+		if bad == "" {
+			h.srv.RunnerImage = " "
+		}
+		state := ""
+		calls := h.fakeDocker(&state)
+		if code, _, _ := h.run("", "runner", "up", "--json"); code != 1 || index(*calls, "pull") != -1 {
+			t.Fatalf("%q was started: %v", bad, *calls)
+		}
+	}
+	if !validImage("ghcr.io/hvoguetech/ros-runner:709a7f70a408") || !validImage("localhost:5000/ros/runner@sha256:"+strings.Repeat("a", 64)) {
+		t.Fatal("good names refused")
+	}
+}
+
+func TestRunnerDownStopsItsBoxesAndRemoveDeletesThem(t *testing.T) {
+	h := newHarness(t)
+	h.signIn(time.Hour)
+	state := ""
+	calls := h.fakeDocker(&state)
+	h.run("", "runner", "up")
+	h.boxes = "ros-devbox-0f1e2d3c-aaa\nros-devbox-0f1e2d3c-bbb\n"
+	*calls = nil
+	if code, out, _ := h.run("", "runner", "down", "--json"); code != 0 || !strings.Contains(out, `"boxes_stopped":2`) {
+		t.Fatalf("down: %d %q", code, out)
+	}
+	if c := (*calls)[index(*calls, "stop")]; strings.Join(c.args, " ") != "stop ros-devbox-0f1e2d3c-aaa ros-devbox-0f1e2d3c-bbb" {
+		t.Fatalf("boxes not stopped: %v", c.args)
+	}
+	ps := (*calls)[index(*calls, "ps")]
+	if !strings.Contains(strings.Join(ps.args, " "), "name=^ros-devbox-0f1e2d3c-") {
+		t.Fatalf("listed other runners' boxes: %v", ps.args)
+	}
+	h.run("", "runner", "up")
+	*calls = nil
+	if code, out, _ := h.run("", "runner", "remove", "--json"); code != 0 || !strings.Contains(out, `"boxes_removed":2`) {
+		t.Fatalf("remove: %d %q", code, out)
+	}
+}
+
+func TestRunnerRemoveWithDockerDownStillUnregistersAndSaysTheContainerIsLeft(t *testing.T) {
+	h := newHarness(t)
+	h.signIn(time.Hour)
+	state := ""
+	h.fakeDocker(&state)
+	h.run("", "runner", "up")
+	h.docker = nil // Docker stopped
+	code, out, _ := h.run("", "runner", "remove", "--json")
+	if code != 0 || !strings.Contains(out, `"container_left":true`) || h.srv.Runner != nil {
+		t.Fatalf("remove: %d %q", code, out)
 	}
 }

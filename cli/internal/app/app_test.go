@@ -19,13 +19,15 @@ import (
 )
 
 type harness struct {
-	t      *testing.T
-	srv    *fakeros.Server
-	repo   string
-	env    map[string]string
-	spawns [][]string
-	exec   func(dir string, argv []string) error
-	docker func(env []string, args ...string) (string, error) // `runner`: plays the docker CLI
+	t         *testing.T
+	srv       *fakeros.Server
+	repo      string
+	env       map[string]string
+	spawns    [][]string
+	exec      func(dir string, argv []string) error
+	docker    func(env []string, args ...string) (string, error) // `runner`: plays the docker CLI
+	boxes     string                                             // `runner`: what `docker ps` lists
+	pullFails bool
 }
 
 func newHarness(t *testing.T) *harness {

@@ -168,20 +168,37 @@ func (r *runnerCmd) up(ctx context.Context, name string) int {
 	if !ok {
 		return code
 	}
-	reg, err := c.RunnerRegister(ctx, machineName(name))
+	// Download first: registering rotates the token, so a failed download must not leave the machine without a runner.
+	_, image, err := c.RunnerShow(ctx)
 	if err != nil {
 		return r.apiFail(err)
 	}
-	if reg.Image == "" || reg.Token == "" {
-		return r.fail("unavailable", "ROS did not say which runner to start; is it up to date?")
+	if !validImage(image) {
+		return r.fail("unavailable", fmt.Sprintf("ROS named a runner image this version won't start (%q); update ros-local", image))
 	}
 	if !r.json {
-		fmt.Fprintf(r.a.Stdout, "Registered %s as %s. Starting the runner (%s) …\n", reg.Name, reg.Provider, reg.Image)
+		fmt.Fprintf(r.a.Stdout, "Downloading the runner (%s) …\n", image)
 	}
-	_, _ = r.docker(ctx, nil, "rm", "-f", RunnerContainer) // a previous one, with the old token
-	if _, err := r.docker(ctx, nil, "pull", reg.Image); err != nil {
+	if _, err := r.docker(ctx, nil, "pull", image); err != nil {
 		return r.fail("docker_failed", "could not download the runner: "+err.Error())
 	}
+	reg, err := c.RunnerRegister(ctx, machineName(name), r.label(ctx))
+	if err != nil {
+		return r.apiFail(err)
+	}
+	if reg.Token == "" {
+		return r.fail("unavailable", "ROS did not return a runner token; is it up to date?")
+	}
+	if reg.Image != "" && reg.Image != image && validImage(reg.Image) {
+		image = reg.Image // changed in between: start what ROS wants now
+		if _, err := r.docker(ctx, nil, "pull", image); err != nil {
+			return r.fail("docker_failed", "could not download the runner: "+err.Error())
+		}
+	}
+	if !r.json {
+		fmt.Fprintf(r.a.Stdout, "Registered %s as %s. Starting the runner …\n", reg.Name, reg.Provider)
+	}
+	_, _ = r.docker(ctx, nil, "rm", "-f", RunnerContainer) // the previous one, with the old token
 	// The token and the model credentials go to `docker` through its own environment and reach the container by
 	// name (-e NAME): never on the command line, where other processes on this machine could read them.
 	env := []string{"ROS_RUNNER_TOKEN=" + reg.Token}
@@ -201,7 +218,7 @@ func (r *runnerCmd) up(ctx context.Context, name string) int {
 	if len(passed) > 0 {
 		args = append(args, "-e", "DOCKER_DEVBOX_EXTRA_ARGS=-e "+strings.Join(passed, " -e "))
 	}
-	args = append(args, reg.Image)
+	args = append(args, image)
 	if _, err := r.docker(ctx, env, args...); err != nil {
 		return r.fail("docker_failed", "could not start the runner: "+err.Error())
 	}
@@ -214,7 +231,7 @@ func (r *runnerCmd) up(ctx context.Context, name string) int {
 		text += "\nNo model credentials were set (ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN): runs here that call a model will fail."
 	}
 	return r.out(map[string]any{"ok": true, "runner": reg.ID, "provider": reg.Provider, "name": reg.Name,
-		"image": reg.Image, "online": online, "model_credentials": passed}, text)
+		"image": image, "online": online, "model_credentials": passed}, text)
 }
 
 func (r *runnerCmd) waitOnline(ctx context.Context, c *api.Client, within time.Duration) bool {
@@ -239,6 +256,36 @@ func (r *runnerCmd) pollEvery() time.Duration {
 	return 3 * time.Second
 }
 
+var imageRef = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$`)
+
+// validImage: a plain image reference (never an option), from a registry host with a path. The runner gets this
+// machine's Docker socket, so only a well-formed name is started.
+func validImage(ref string) bool {
+	return ref != "" && !strings.HasPrefix(ref, "-") && imageRef.MatchString(ref)
+}
+
+// label is the runner id the current container was started for (its ros.runner label), or "".
+func (r *runnerCmd) label(ctx context.Context) string {
+	out, err := r.docker(ctx, nil, "inspect", "--format", `{{index .Config.Labels "ros.runner"}}`, RunnerContainer)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// boxes are the run boxes this machine's runner started (ros-devbox-<infix>-…, label ros.devbox=1).
+func (r *runnerCmd) boxes(ctx context.Context, runnerID string) []string {
+	if runnerID == "" {
+		return nil
+	}
+	out, err := r.docker(ctx, nil, "ps", "-a", "--filter", "label=ros.devbox=1",
+		"--filter", "name=^ros-devbox-"+infix(runnerID)+"-", "--format", "{{.Names}}")
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(out)
+}
+
 // container is the runner container's state ("running", "exited", …) or "" when there is none.
 func (r *runnerCmd) container(ctx context.Context) string {
 	out, err := r.docker(ctx, nil, "inspect", "--format", "{{.State.Status}}", RunnerContainer)
@@ -253,16 +300,20 @@ func (r *runnerCmd) down(ctx context.Context) int {
 		return r.fail("docker_unavailable", why)
 	}
 	had := r.container(ctx) != ""
+	boxes := r.boxes(ctx, r.label(ctx))
 	if had {
 		if _, err := r.docker(ctx, nil, "rm", "-f", RunnerContainer); err != nil {
 			return r.fail("docker_failed", err.Error())
 		}
 	}
+	if len(boxes) > 0 { // stopped, not removed: their files stay, and the runner starts them again when needed
+		_, _ = r.docker(ctx, nil, append([]string{"stop"}, boxes...)...)
+	}
 	text := "The runner is stopped. Runs placed on this machine wait until `ros-local runner up`."
 	if !had {
 		text = "The runner wasn't running."
 	}
-	return r.out(map[string]any{"ok": true, "stopped": had}, text)
+	return r.out(map[string]any{"ok": true, "stopped": had, "boxes_stopped": len(boxes)}, text)
 }
 
 func (r *runnerCmd) status(ctx context.Context) int {
@@ -299,18 +350,30 @@ func (r *runnerCmd) status(ctx context.Context) int {
 }
 
 func (r *runnerCmd) remove(ctx context.Context) int {
-	if r.dockerReady(ctx) == "" && r.container(ctx) != "" {
-		if _, err := r.docker(ctx, nil, "rm", "-f", RunnerContainer); err != nil {
-			return r.fail("docker_failed", err.Error())
-		}
-	}
 	_, c, code, ok := r.client(ctx)
 	if !ok {
 		return code
 	}
+	left := r.dockerReady(ctx) != ""
+	removedBoxes := 0
+	if !left && r.container(ctx) != "" {
+		boxes := r.boxes(ctx, r.label(ctx))
+		if _, err := r.docker(ctx, nil, "rm", "-f", RunnerContainer); err != nil {
+			return r.fail("docker_failed", err.Error())
+		}
+		if len(boxes) > 0 {
+			if _, err := r.docker(ctx, nil, append([]string{"rm", "-f"}, boxes...)...); err == nil {
+				removedBoxes = len(boxes)
+			}
+		}
+	}
 	if err := c.RunnerRemove(ctx); err != nil {
 		return r.apiFail(err)
 	}
-	return r.out(map[string]any{"ok": true, "removed": true},
-		"This machine is no longer a runner: ROS won't place runs here.")
+	text := "This machine is no longer a runner: ROS won't place runs here."
+	if left {
+		text += "\nDocker isn't running, so the runner container is still on this machine: once Docker is up, run " +
+			"`ros-local runner down` (it can't reach ROS any more either way)."
+	}
+	return r.out(map[string]any{"ok": true, "removed": true, "container_left": left, "boxes_removed": removedBoxes}, text)
 }

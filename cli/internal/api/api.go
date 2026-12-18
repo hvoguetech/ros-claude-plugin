@@ -681,9 +681,14 @@ type LocalRunner struct {
 }
 
 // RunnerRegister registers (or re-registers) this device as its person's runner; the answer carries a new token.
-func (c *Client) RunnerRegister(ctx context.Context, name string) (*LocalRunner, error) {
+// replaces is the runner this machine ran before (after a new sign-in the device is new): ROS removes it.
+func (c *Client) RunnerRegister(ctx context.Context, name, replaces string) (*LocalRunner, error) {
 	out := &LocalRunner{}
-	if err := c.postJSON(ctx, "/v1/local/runner", map[string]string{"name": name}, out); err != nil {
+	body := map[string]string{"name": name}
+	if replaces != "" {
+		body["replaces"] = replaces
+	}
+	if err := c.postJSON(ctx, "/v1/local/runner", body, out); err != nil {
 		return nil, err
 	}
 	return out, nil
