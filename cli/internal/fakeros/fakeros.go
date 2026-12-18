@@ -91,6 +91,11 @@ type Server struct {
 	Attention      map[string]any // the answer ("" cursor gets it without events)
 	AttentionCalls []string       // cursors received
 
+	// this machine as a runner (/v1/local/runner)
+	Runner      map[string]any // the device's runner; nil = none
+	RunnerImage string
+	RunnerMints int // registrations (each a new token)
+
 	// model gateway (POST /v1/local/model-token)
 	ModelTokenError  string           // "" = succeed; model_access_own | no_provider_key | insufficient_scope
 	ModelTokenBodies []map[string]any // bodies received
@@ -124,6 +129,9 @@ func New() *Server {
 	mux.HandleFunc("GET /v1/local/artifacts/{id}", s.auth(s.artifact))
 	mux.HandleFunc("POST /v1/local/tasks", s.auth(s.createTask))
 	mux.HandleFunc("GET /v1/local/attention", s.auth(s.attention))
+	mux.HandleFunc("POST /v1/local/runner", s.auth(s.runnerRegister))
+	mux.HandleFunc("GET /v1/local/runner", s.auth(s.runnerShow))
+	mux.HandleFunc("DELETE /v1/local/runner", s.auth(s.runnerRemove))
 	mux.HandleFunc("POST /v1/local/model-token", s.auth(s.modelToken))
 	s.Server = httptest.NewServer(mux)
 	return s
@@ -571,6 +579,44 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		out["events"] = []any{}
 	}
 	writeJSON(w, 200, out)
+}
+
+func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) {
+	var body map[string]string
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.RunnerMints++
+	if s.Runner == nil {
+		s.Runner = map[string]any{"id": "0f1e2d3c-aaaa-bbbb-cccc-000000000001", "provider": "runner:0f1e2d3c-aaaa-bbbb-cccc-000000000001",
+			"local_keys": true, "tags": []string{"local"}, "online": true}
+	}
+	s.Runner["name"] = body["name"]
+	out := map[string]any{"token": fmt.Sprintf("runner-token-%d", s.RunnerMints), "image": s.image()}
+	for k, v := range s.Runner {
+		out[k] = v
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) image() string {
+	if s.RunnerImage == "" {
+		return "ghcr.io/hvoguetech/ros-runner:test"
+	}
+	return s.RunnerImage
+}
+
+func (s *Server) runnerShow(w http.ResponseWriter, _ *http.Request) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	writeJSON(w, 200, map[string]any{"runner": s.Runner, "image": s.image()})
+}
+
+func (s *Server) runnerRemove(w http.ResponseWriter, _ *http.Request) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.Runner = nil
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {

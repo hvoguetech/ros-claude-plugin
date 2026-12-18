@@ -666,6 +666,54 @@ func (c *Client) Attention(ctx context.Context, cursor string) (map[string]any, 
 	return out, nil
 }
 
+// --- this machine as a runner (ros desktop spec §4.7, R2) ----------------------------------------------
+
+// LocalRunner is this device's runner (GET/POST /v1/local/runner).
+type LocalRunner struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Provider  string   `json:"provider"`
+	LocalKeys bool     `json:"local_keys"`
+	Tags      []string `json:"tags"`
+	Online    bool     `json:"online"`
+	Token     string   `json:"token,omitempty"` // only on register
+	Image     string   `json:"image,omitempty"` // only on register
+}
+
+// RunnerRegister registers (or re-registers) this device as its person's runner; the answer carries a new token.
+func (c *Client) RunnerRegister(ctx context.Context, name string) (*LocalRunner, error) {
+	out := &LocalRunner{}
+	if err := c.postJSON(ctx, "/v1/local/runner", map[string]string{"name": name}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RunnerShow is this device's runner (nil when it has none) and the runner image this deployment wants.
+func (c *Client) RunnerShow(ctx context.Context) (*LocalRunner, string, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, "/v1/local/runner", nil, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	var out struct {
+		Runner *LocalRunner `json:"runner"`
+		Image  string       `json:"image"`
+	}
+	if err := c.doJSON(req, &out); err != nil {
+		return nil, "", err
+	}
+	return out.Runner, out.Image, nil
+}
+
+// RunnerRemove unregisters this device's runner: its token stops and runs can't be placed there any more.
+func (c *Client) RunnerRemove(ctx context.Context) error {
+	req, err := c.newRequest(ctx, http.MethodDelete, "/v1/local/runner", nil, nil)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(req, &map[string]any{})
+}
+
 // --- model gateway ------------------------------------------------------------------------------------
 
 // ModelToken is the answer to POST /v1/local/model-token: a short-lived credential for ROS's model gateway
