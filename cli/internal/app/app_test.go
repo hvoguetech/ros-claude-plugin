@@ -2,7 +2,9 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,12 +19,15 @@ import (
 )
 
 type harness struct {
-	t      *testing.T
-	srv    *fakeros.Server
-	repo   string
-	env    map[string]string
-	spawns [][]string
-	exec   func(dir string, argv []string) error
+	t         *testing.T
+	srv       *fakeros.Server
+	repo      string
+	env       map[string]string
+	spawns    [][]string
+	exec      func(dir string, argv []string) error
+	docker    func(env []string, args ...string) (string, error) // `runner`: plays the docker CLI
+	boxes     string                                             // `runner`: what `docker ps` lists
+	pullFails bool
 }
 
 func newHarness(t *testing.T) *harness {
@@ -57,6 +62,12 @@ func (h *harness) run(stdin string, args ...string) (int, string, string) {
 		Getenv: func(k string) string { return h.env[k] }, Getwd: func() (string, error) { return h.repo, nil },
 		HTTPTimeout: 5 * time.Second,
 		Spawn:       func(args ...string) error { h.spawns = append(h.spawns, args); return nil },
+		Docker: func(_ context.Context, env []string, args ...string) (string, error) {
+			if h.docker != nil {
+				return h.docker(env, args...)
+			}
+			return "", errors.New("docker isn't available in this test")
+		},
 		Exec: func(dir string, argv []string) error {
 			if h.exec != nil {
 				return h.exec(dir, argv)

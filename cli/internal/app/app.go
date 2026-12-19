@@ -39,6 +39,8 @@ type App struct {
 	Exec func(dir string, argv []string) error
 	// Executable is this binary's path, written into Claude Code's apiKeyHelper; nil = "ros-local" on PATH.
 	Executable func() (string, error)
+	// Docker runs the docker CLI (`runner`) with extra environment for the docker process itself; nil = the real one.
+	Docker func(ctx context.Context, env []string, args ...string) (string, error)
 }
 
 // New returns the App for the real process.
@@ -67,6 +69,8 @@ Usage:
                                                               never reaches this machine
   ros-local attention [--since CURSOR] [--json]               what waits on you, what runs, your notifications
                                                               (the desktop app's menu bar)
+  ros-local runner [up|down|status|remove] [--name N] [--json]
+                                                              run your own ROS runs on this machine (Docker)
   ros-local version
 
 Called by the plugin (not by hand):
@@ -102,6 +106,8 @@ func (a *App) Run(args []string) int {
 		return a.send(rest)
 	case "attention":
 		return a.attention(rest)
+	case "runner":
+		return a.runner(rest)
 	case "mcp-headers":
 		return a.mcpHeaders(rest)
 	case "model-token":
