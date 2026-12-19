@@ -70,6 +70,7 @@ Usage:
   ros-local attention [--since CURSOR] [--json]               what waits on you, what runs, your notifications
                                                               (the desktop app's menu bar)
   ros-local runner [up|down|status|remove] [--name N] [--json]
+  ros-local app [list|up|down|remove|logs] [name] [--json]
                                                               run your own ROS runs on this machine (Docker)
   ros-local version
 
@@ -108,6 +109,8 @@ func (a *App) Run(args []string) int {
 		return a.attention(rest)
 	case "runner":
 		return a.runner(rest)
+	case "app":
+		return a.app(rest)
 	case "mcp-headers":
 		return a.mcpHeaders(rest)
 	case "model-token":

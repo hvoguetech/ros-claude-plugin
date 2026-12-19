@@ -28,6 +28,7 @@ type harness struct {
 	docker    func(env []string, args ...string) (string, error) // `runner`: plays the docker CLI
 	boxes     string                                             // `runner`: what `docker ps` lists
 	pullFails bool
+	allocated map[int]bool // `app`: host ports docker says are taken
 }
 
 func newHarness(t *testing.T) *harness {
@@ -44,7 +45,8 @@ func newHarness(t *testing.T) *harness {
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
 	}
-	return &harness{t: t, srv: srv, repo: repo, env: map[string]string{"ROS_URL": srv.URL}}
+	// never the real ~/ros-apps
+	return &harness{t: t, srv: srv, repo: repo, env: map[string]string{"ROS_URL": srv.URL, "ROS_APPS_DIR": t.TempDir()}}
 }
 
 func (h *harness) signIn(expiresIn time.Duration) string {

@@ -207,16 +207,28 @@ func (r *runnerCmd) up(ctx context.Context, name string) int {
 		"-v", "/var/run/docker.sock:/var/run/docker.sock",
 		"-e", "ROS_CLOUD_URL=" + cloud, "-e", "ROS_RUNNER_TOKEN",
 		"-e", "DOCKER_DEVBOX_NAME_INFIX=" + infix(reg.ID)}
-	var passed []string
+	passed := []string{}
+	var boxArgs []string
 	for _, k := range modelEnv {
 		if v := r.a.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 			args = append(args, "-e", k)
 			passed = append(passed, k)
+			boxArgs = append(boxArgs, "-e", k)
 		}
 	}
-	if len(passed) > 0 {
-		args = append(args, "-e", "DOCKER_DEVBOX_EXTRA_ARGS=-e "+strings.Join(passed, " -e "))
+	// New apps a run builds land in ~/ros-apps on this machine (spec §4.8, R6): every box gets it at /ros-apps.
+	appsNote := ""
+	if dir, err := r.a.appsDir(); err != nil {
+		appsNote = "\nApps won't be saved on this machine: " + err.Error()
+	} else if err := r.appsMountWorks(ctx, dir, image); err != nil {
+		appsNote = "\nApps won't be saved on this machine: " + err.Error()
+	} else {
+		boxArgs = append(boxArgs, "-v", dir+":"+BoxAppsDir, "-e", "ROS_LOCAL_APPS="+BoxAppsDir, "-e", "ROS_LOCAL_APPS_HOST="+dir)
+	}
+	if len(boxArgs) > 0 {
+		// the runner splits this on spaces: appsDir refuses a path with any
+		args = append(args, "-e", "DOCKER_DEVBOX_EXTRA_ARGS="+strings.Join(boxArgs, " "))
 	}
 	args = append(args, image)
 	if _, err := r.docker(ctx, env, args...); err != nil {
@@ -227,6 +239,7 @@ func (r *runnerCmd) up(ctx context.Context, name string) int {
 	if !online {
 		text = "The runner started but hasn't reached ROS yet (the first start downloads a few GB). Check with `ros-local runner status`."
 	}
+	text += appsNote
 	if len(passed) == 0 {
 		text += "\nNo model credentials were set (ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN): runs here that call a model will fail."
 	}
