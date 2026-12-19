@@ -2,8 +2,11 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -18,8 +21,8 @@ func writeApp(t *testing.T, dir, folder, manifest string) {
 	}
 }
 
-// fakeAppDocker plays Docker for `app`: `running` is the set of app containers up.
-func (h *harness) fakeAppDocker(running map[string]bool) *[]dockerCall {
+// fakeAppDocker plays Docker for `app`: `running` maps app containers up to their published host port.
+func (h *harness) fakeAppDocker(running map[string]int) *[]dockerCall {
 	calls := &[]dockerCall{}
 	h.docker = func(env []string, args ...string) (string, error) {
 		*calls = append(*calls, dockerCall{env, args})
@@ -27,18 +30,30 @@ func (h *harness) fakeAppDocker(running map[string]bool) *[]dockerCall {
 		case "info":
 			return "29.0.0\n", nil
 		case "inspect":
-			if running[args[len(args)-1]] {
-				return "running\n", nil
+			p, ok := running[args[len(args)-1]]
+			if !ok {
+				return "", errNoContainer
 			}
-			return "", errNoContainer
+			if strings.Contains(strings.Join(args, " "), "ros.app.port") {
+				return fmt.Sprintf("%d\n", p), nil
+			}
+			return "running\n", nil
 		case "ps":
 			return "ghcr.io/hvoguetech/ros-box:deps-abc\n", nil
 		case "run":
+			name, port := "", 0
 			for i, a := range args {
 				if a == "--name" {
-					running[args[i+1]] = true
+					name = args[i+1]
+				}
+				if a == "--label" && strings.HasPrefix(args[i+1], "ros.app.port=") {
+					port, _ = strconv.Atoi(strings.TrimPrefix(args[i+1], "ros.app.port="))
 				}
 			}
+			if h.allocated[port] {
+				return "", errors.New("Bind for 127.0.0.1:" + strconv.Itoa(port) + " failed: port is already allocated")
+			}
+			running[name] = port
 		case "rm", "stop":
 			delete(running, args[len(args)-1])
 		}
@@ -54,7 +69,8 @@ func TestAppUpRunsOnLoopbackWithOnlyItsFolder(t *testing.T) {
 	old := portFree
 	portFree = func(p int) bool { return p != 3000 } // 3000 is taken on this machine
 	defer func() { portFree = old }()
-	calls := h.fakeAppDocker(map[string]bool{})
+	running := map[string]int{}
+	calls := h.fakeAppDocker(running)
 
 	code, out, _ := h.run("", "app", "up", "todo", "--json")
 	if code != 0 {
@@ -65,10 +81,11 @@ func TestAppUpRunsOnLoopbackWithOnlyItsFolder(t *testing.T) {
 	if v["url"] != "http://localhost:3001" {
 		t.Fatalf("url = %v", v["url"])
 	}
-	run := (*calls)[index(*calls, "run")].args
-	line := strings.Join(run, " ")
-	for _, want := range []string{"-p 127.0.0.1:3001:3000", "-v " + filepath.Join(dir, "todo") + ":/app",
-		"ghcr.io/hvoguetech/ros-box:deps-abc", "npm install && exec npm run dev", "--name ros-app-todo"} {
+	real, _ := filepath.EvalSymlinks(filepath.Join(dir, "todo"))
+	line := strings.Join((*calls)[index(*calls, "run")].args, " ")
+	for _, want := range []string{"-p 127.0.0.1:3001:3000", "--mount type=bind,src=" + real + ",dst=/app",
+		"--network ros-apps", "no-new-privileges", "ghcr.io/hvoguetech/ros-box:deps-abc",
+		"npm install && exec npm run dev", "--name ros-app-todo", "ros.app.port=3001"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("run args missing %q: %s", want, line)
 		}
@@ -76,21 +93,47 @@ func TestAppUpRunsOnLoopbackWithOnlyItsFolder(t *testing.T) {
 	if strings.Contains(line, "docker.sock") || strings.Contains(line, "0.0.0.0:") {
 		t.Fatalf("app container gets more than its folder: %s", line)
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "todo", ".ros-port")); strings.TrimSpace(string(b)) != "3001" {
-		t.Fatalf(".ros-port = %q", b)
+	if _, err := os.Lstat(filepath.Join(dir, "todo", ".ros-port")); err == nil {
+		t.Fatal("nothing should be written into the app's folder")
 	}
-	// up again keeps its port (now free again after its old container is removed)
+	// up again keeps its port (free again once its old container is removed)
 	portFree = func(p int) bool { return true }
 	h.run("", "app", "up", "todo", "--json")
-	if !strings.Contains(strings.Join((*calls)[len(*calls)-1].args, " "), "127.0.0.1:3001:3000") {
-		t.Fatal("second up didn't keep port 3001")
+	if running["ros-app-todo"] != 3001 {
+		t.Fatalf("second up didn't keep port 3001: %v", running)
+	}
+	// taken between the check and the start: retried on the next port
+	h.allocated = map[int]bool{3001: true}
+	code, out, _ = h.run("", "app", "up", "todo", "--json")
+	if code != 0 || running["ros-app-todo"] == 3001 {
+		t.Fatalf("no retry on an allocated port: %d %s %v", code, out, running)
+	}
+}
+
+func TestAppRefusesLinks(t *testing.T) {
+	h := newHarness(t)
+	dir := h.env["ROS_APPS_DIR"]
+	h.fakeAppDocker(map[string]int{})
+	elsewhere := t.TempDir()
+	writeApp(t, elsewhere, "secret", `{"name":"linked","port":3000,"start":"x"}`)
+	if err := os.Symlink(filepath.Join(elsewhere, "secret"), filepath.Join(dir, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	// a real folder whose manifest is a link to a file elsewhere
+	_ = os.MkdirAll(filepath.Join(dir, "sneaky"), 0o755)
+	_ = os.Symlink(filepath.Join(elsewhere, "secret", "ros-app.json"), filepath.Join(dir, "sneaky", "ros-app.json"))
+	for _, name := range []string{"linked", "sneaky"} {
+		code, out, _ := h.run("", "app", "up", name, "--json")
+		if code == 0 || !strings.Contains(out, `"bad_app"`) {
+			t.Fatalf("%s: exit %d %s", name, code, out)
+		}
 	}
 }
 
 func TestAppRefusesBadManifests(t *testing.T) {
 	h := newHarness(t)
 	dir := h.env["ROS_APPS_DIR"]
-	h.fakeAppDocker(map[string]bool{})
+	h.fakeAppDocker(map[string]int{})
 	writeApp(t, dir, "wrong", `{"name":"other","port":3000,"start":"x"}`)
 	writeApp(t, dir, "noport", `{"name":"noport","start":"x"}`)
 	for _, name := range []string{"wrong", "noport", "missing", "../etc"} {
@@ -107,8 +150,7 @@ func TestAppList(t *testing.T) {
 	writeApp(t, dir, "todo", `{"name":"todo","port":3000,"start":"x"}`)
 	writeApp(t, dir, "blog", `{"name":"nope","port":3000,"start":"x"}`)
 	_ = os.MkdirAll(filepath.Join(dir, "half-built"), 0o755)
-	_ = os.WriteFile(filepath.Join(dir, "todo", ".ros-port"), []byte("3005\n"), 0o644)
-	h.fakeAppDocker(map[string]bool{"ros-app-todo": true})
+	h.fakeAppDocker(map[string]int{"ros-app-todo": 3005})
 
 	code, out, _ := h.run("", "app", "list", "--json")
 	if code != 0 {
@@ -148,5 +190,29 @@ func TestAppsDirRefusesSpaces(t *testing.T) {
 	h.env["ROS_APPS_DIR"] = filepath.Join(t.TempDir(), "ROS Apps")
 	if _, err := (&App{Getenv: func(k string) string { return h.env[k] }}).appsDir(); err == nil {
 		t.Fatal("a path with a space was accepted")
+	}
+}
+
+func TestRunnerUpLeavesOutAMountDockerCantShare(t *testing.T) {
+	h := newHarness(t)
+	h.signIn(3600e9)
+	state := ""
+	calls := h.fakeDocker(&state)
+	inner := h.docker
+	h.docker = func(env []string, args ...string) (string, error) {
+		if len(args) > 1 && args[1] == "--rm" {
+			return "", nil // the container ran, but the file never showed up here (folder not shared)
+		}
+		return inner(env, args...)
+	}
+	code, out, _ := h.run("", "runner", "up")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if strings.Contains(strings.Join(find(*calls, "run").args, " "), "/ros-apps") {
+		t.Fatal("a mount Docker can't share was given to the boxes")
+	}
+	if !strings.Contains(out, "Apps won't be saved on this machine") {
+		t.Fatalf("no warning: %s", out)
 	}
 }

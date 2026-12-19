@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,9 @@ func (h *harness) fakeDocker(state *string) *[]dockerCall {
 				return "", errors.New("docker pull: network unreachable")
 			}
 		case "run":
+			if probeMount(args) {
+				return "", nil
+			}
 			*state = "running"
 			for i, a := range args {
 				if a == "--label" && strings.HasPrefix(args[i+1], "ros.runner=") {
@@ -56,7 +60,7 @@ func (h *harness) fakeDocker(state *string) *[]dockerCall {
 
 func index(calls []dockerCall, cmd string) int {
 	for i := range calls {
-		if calls[i].args[0] == cmd {
+		if calls[i].args[0] == cmd && !(cmd == "run" && len(calls[i].args) > 1 && calls[i].args[1] == "--rm") { // not the mount probe
 			return i
 		}
 	}
@@ -66,10 +70,8 @@ func index(calls []dockerCall, cmd string) int {
 var errNoContainer = errors.New("Error: No such object: ros-runner")
 
 func find(calls []dockerCall, cmd string) *dockerCall {
-	for i := range calls {
-		if calls[i].args[0] == cmd {
-			return &calls[i]
-		}
+	if i := index(calls, cmd); i >= 0 {
+		return &calls[i]
 	}
 	return nil
 }
@@ -261,4 +263,22 @@ func TestRunnerRemoveWithDockerDownStillUnregistersAndSaysTheContainerIsLeft(t *
 	if code != 0 || !strings.Contains(out, `"container_left":true`) || h.srv.Runner != nil {
 		t.Fatalf("remove: %d %q", code, out)
 	}
+}
+
+// probeMount plays the apps-folder probe (`run --rm … touch /x/.ros-probe`): the file appears on the host, as when
+// Docker shares the folder. Reports whether args were that probe.
+func probeMount(args []string) bool {
+	if len(args) < 2 || args[1] != "--rm" {
+		return false
+	}
+	for i, a := range args {
+		if a == "--mount" {
+			for _, part := range strings.Split(args[i+1], ",") {
+				if strings.HasPrefix(part, "src=") {
+					_ = os.WriteFile(strings.TrimPrefix(part, "src=")+"/.ros-probe", nil, 0o644)
+				}
+			}
+		}
+	}
+	return true
 }

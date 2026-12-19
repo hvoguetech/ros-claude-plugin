@@ -17,6 +17,9 @@ import (
 // BoxAppsDir is where a run box sees this machine's apps folder (ros desktop spec §4.8, R6).
 const BoxAppsDir = "/ros-apps"
 
+// AppsNetwork is the Docker network apps run on: apart from the runner and the run boxes.
+const AppsNetwork = "ros-apps"
+
 // DefaultBoxImage runs an app when no run box shows which image this machine uses.
 const DefaultBoxImage = "ghcr.io/hvoguetech/ros-box:latest"
 
@@ -45,8 +48,13 @@ func (a *App) appsDir() (string, error) {
 		}
 		dir = filepath.Join(home, "ros-apps")
 	}
-	if strings.ContainsAny(dir, " \t\n") {
-		return "", fmt.Errorf("the apps folder %q has a space in its path (set ROS_APPS_DIR to one without)", dir)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	dir = abs
+	if strings.ContainsAny(dir, " \t\n:") {
+		return "", fmt.Errorf("the apps folder %q has a space or ':' in its path (set ROS_APPS_DIR to one without)", dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -56,13 +64,41 @@ func (a *App) appsDir() (string, error) {
 
 func appContainer(name string) string { return "ros-app-" + name }
 
-// readManifest reads <dir>/<name>/ros-app.json and checks it: the name matches its folder, the port is a port.
+// appFolder is <dir>/<name> as a real directory inside dir: the folder is written by agents, so a link that points
+// anywhere else (the person's home, ~/.ssh) is refused rather than mounted into the app or written through.
+func appFolder(dir, name string) (string, error) {
+	if !appSlug.MatchString(name) {
+		return "", fmt.Errorf("%q isn't an app name (lowercase letters, digits and dashes)", name)
+	}
+	p := filepath.Join(dir, name)
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return "", fmt.Errorf("no app %q", name)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%s isn't a folder (links aren't followed)", p)
+	}
+	realDir, err1 := filepath.EvalSymlinks(dir)
+	realApp, err2 := filepath.EvalSymlinks(p)
+	if err1 != nil || err2 != nil || realApp != filepath.Join(realDir, name) {
+		return "", fmt.Errorf("%s isn't inside %s", p, dir)
+	}
+	return realApp, nil
+}
+
+// readManifest reads <dir>/<name>/ros-app.json (a regular file, never through a link) and checks it: the name matches
+// its folder, the port is a port.
 func readManifest(dir, name string) (AppManifest, error) {
 	var m AppManifest
-	if !appSlug.MatchString(name) {
-		return m, fmt.Errorf("%q isn't an app name (lowercase letters, digits and dashes)", name)
+	folder, err := appFolder(dir, name)
+	if err != nil {
+		return m, err
 	}
-	b, err := os.ReadFile(filepath.Join(dir, name, "ros-app.json"))
+	mp := filepath.Join(folder, "ros-app.json")
+	if fi, err := os.Lstat(mp); err != nil || !fi.Mode().IsRegular() || fi.Size() > 64<<10 {
+		return m, fmt.Errorf("no app %q (no %s/ros-app.json, or it isn't a plain file)", name, name)
+	}
+	b, err := os.ReadFile(mp)
 	if err != nil {
 		return m, fmt.Errorf("no app %q (no %s/ros-app.json)", name, name)
 	}
@@ -173,7 +209,7 @@ func (r *runnerCmd) appList(ctx context.Context, dir string) int {
 	entries, _ := os.ReadDir(dir)
 	rows := []appRow{}
 	for _, e := range entries {
-		if !e.IsDir() || !appSlug.MatchString(e.Name()) {
+		if !e.IsDir() || !appSlug.MatchString(e.Name()) { // DirEntry is lstat: links are skipped
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(dir, e.Name(), "ros-app.json")); err != nil {
@@ -184,7 +220,7 @@ func (r *runnerCmd) appList(ctx context.Context, dir string) int {
 			row.State, row.Error = "broken", err.Error()
 		} else {
 			row.State = r.appState(ctx, e.Name())
-			if p := savedPort(dir, e.Name()); p > 0 && row.State == "running" {
+			if p := r.appPort(ctx, e.Name()); p > 0 && row.State == "running" {
 				row.Port, row.URL = p, fmt.Sprintf("http://localhost:%d", p)
 			}
 		}
@@ -205,12 +241,14 @@ func (r *runnerCmd) appList(ctx context.Context, dir string) int {
 	return r.out(map[string]any{"ok": true, "dir": dir, "apps": rows}, strings.TrimRight(b.String(), "\n"))
 }
 
-func savedPort(dir, name string) int {
-	b, err := os.ReadFile(filepath.Join(dir, name, ".ros-port"))
+// appPort is the host port the app's container publishes (its label), 0 when there is none. Kept with the container,
+// never in the app's folder: that folder is the agent's to write.
+func (r *runnerCmd) appPort(ctx context.Context, name string) int {
+	out, err := r.docker(ctx, nil, "inspect", "--format", `{{index .Config.Labels "ros.app.port"}}`, appContainer(name))
 	if err != nil {
 		return 0
 	}
-	p, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	p, _ := strconv.Atoi(strings.TrimSpace(out))
 	return p
 }
 
@@ -224,13 +262,13 @@ var portFree = func(p int) bool {
 	return true
 }
 
-// hostPort keeps the app's last port when free, else its own port, else the next free one above it.
-func hostPort(saved, want int) (int, error) {
-	if saved > 0 && portFree(saved) {
+// hostPort keeps the app's last port when free, else its own port, else the next free one above it (skipping tried).
+func hostPort(saved, want int, tried map[int]bool) (int, error) {
+	if saved > 0 && !tried[saved] && portFree(saved) {
 		return saved, nil
 	}
 	for p := want; p < want+100 && p <= 65535; p++ {
-		if portFree(p) {
+		if !tried[p] && portFree(p) {
 			return p, nil
 		}
 	}
@@ -255,29 +293,66 @@ func (r *runnerCmd) appUp(ctx context.Context, dir, name string) int {
 	if err != nil {
 		return r.fail("bad_app", err.Error())
 	}
+	saved := r.appPort(ctx, name)
 	// stop the old one first: its port is then free to keep
 	if _, err := r.docker(ctx, nil, "rm", "-f", appContainer(name)); err != nil && !isNoContainer(err) {
 		return r.fail("docker_failed", err.Error())
-	}
-	hp, err := hostPort(savedPort(dir, name), m.Port)
-	if err != nil {
-		return r.fail("no_port", err.Error())
 	}
 	cmd := "exec " + m.Start
 	if strings.TrimSpace(m.Install) != "" {
 		cmd = m.Install + " && " + cmd
 	}
-	// Only the app's own folder, published on loopback only: no Docker socket, no other files, no credentials.
-	args := []string{"run", "-d", "--init", "--name", appContainer(name), "--label", "ros.app=" + name,
-		"-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
-		"-v", filepath.Join(dir, name) + ":/app", "-w", "/app",
-		"-e", fmt.Sprintf("PORT=%d", m.Port),
-		r.boxImage(ctx), "sh", "-c", cmd}
-	if _, err := r.docker(ctx, nil, args...); err != nil {
-		return r.fail("docker_failed", "could not start "+name+": "+err.Error())
+	image := r.boxImage(ctx)
+	_, _ = r.docker(ctx, nil, "network", "create", AppsNetwork) // exists already: fine
+	tried := map[int]bool{}
+	for attempt := 0; attempt < 5; attempt++ {
+		hp, err := hostPort(saved, m.Port, tried)
+		if err != nil {
+			return r.fail("no_port", err.Error())
+		}
+		tried[hp] = true
+		// checked again right before mounting: the folder must still be a real folder inside dir
+		folder, err := appFolder(dir, name)
+		if err != nil {
+			return r.fail("bad_app", err.Error())
+		}
+		// Only the app's own folder, published on loopback only, on its own network (not the runner's or the boxes'),
+		// no Docker socket, no credentials, no privilege escalation.
+		args := []string{"run", "-d", "--init", "--name", appContainer(name),
+			"--label", "ros.app=" + name, "--label", "ros.app.port=" + strconv.Itoa(hp),
+			"--network", AppsNetwork, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
+			"--mount", "type=bind,src=" + folder + ",dst=/app", "-w", "/app",
+			"--security-opt", "no-new-privileges", "--pids-limit", "1024", "--memory", "4g",
+			"-e", fmt.Sprintf("PORT=%d", m.Port),
+			image, "sh", "-c", cmd}
+		_, err = r.docker(ctx, nil, args...)
+		if err == nil {
+			url := fmt.Sprintf("http://localhost:%d", hp)
+			return r.out(map[string]any{"ok": true, "name": name, "state": "running", "port": hp, "url": url},
+				fmt.Sprintf("%s is starting at %s (logs: ros-local app logs %s).", name, url, name))
+		}
+		_, _ = r.docker(ctx, nil, "rm", "-f", appContainer(name))
+		if !strings.Contains(err.Error(), "already allocated") && !strings.Contains(err.Error(), "address already in use") {
+			return r.fail("docker_failed", "could not start "+name+": "+err.Error())
+		}
+		saved = 0 // taken since we looked: the next free one
 	}
-	_ = os.WriteFile(filepath.Join(dir, name, ".ros-port"), []byte(strconv.Itoa(hp)+"\n"), 0o644)
-	url := fmt.Sprintf("http://localhost:%d", hp)
-	return r.out(map[string]any{"ok": true, "name": name, "state": "running", "port": hp, "url": url},
-		fmt.Sprintf("%s is starting at %s (logs: ros-local app logs %s).", name, url, name))
+	return r.fail("no_port", "every port tried was taken while starting")
+}
+
+// appsMountWorks checks Docker can really share dir with a container (Docker Desktop's shared folders, Colima/Lima
+// mounts): a container writes a file there and it must appear on this machine. A mount that can't work is left out
+// of the boxes' arguments, or every run here would fail to start.
+func (r *runnerCmd) appsMountWorks(ctx context.Context, dir, image string) error {
+	probe := filepath.Join(dir, ".ros-probe")
+	_ = os.Remove(probe)
+	defer os.Remove(probe)
+	if _, err := r.docker(ctx, nil, "run", "--rm", "--entrypoint", "sh", "--mount", "type=bind,src="+dir+",dst=/x",
+		image, "-c", "touch /x/.ros-probe"); err != nil {
+		return fmt.Errorf("Docker can't share %s with containers: %v", dir, err)
+	}
+	if _, err := os.Stat(probe); err != nil {
+		return fmt.Errorf("Docker didn't share %s with containers (add it to Docker's shared folders)", dir)
+	}
+	return nil
 }

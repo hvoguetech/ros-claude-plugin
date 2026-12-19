@@ -221,6 +221,8 @@ func (r *runnerCmd) up(ctx context.Context, name string) int {
 	appsNote := ""
 	if dir, err := r.a.appsDir(); err != nil {
 		appsNote = "\nApps won't be saved on this machine: " + err.Error()
+	} else if err := r.appsMountWorks(ctx, dir, image); err != nil {
+		appsNote = "\nApps won't be saved on this machine: " + err.Error()
 	} else {
 		boxArgs = append(boxArgs, "-v", dir+":"+BoxAppsDir, "-e", "ROS_LOCAL_APPS="+BoxAppsDir, "-e", "ROS_LOCAL_APPS_HOST="+dir)
 	}

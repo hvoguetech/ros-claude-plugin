@@ -28,6 +28,7 @@ type harness struct {
 	docker    func(env []string, args ...string) (string, error) // `runner`: plays the docker CLI
 	boxes     string                                             // `runner`: what `docker ps` lists
 	pullFails bool
+	allocated map[int]bool // `app`: host ports docker says are taken
 }
 
 func newHarness(t *testing.T) *harness {
