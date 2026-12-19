@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -53,8 +56,8 @@ func (a *App) appsDir() (string, error) {
 		return "", err
 	}
 	dir = abs
-	if strings.ContainsAny(dir, " \t\n:") {
-		return "", fmt.Errorf("the apps folder %q has a space or ':' in its path (set ROS_APPS_DIR to one without)", dir)
+	if strings.ContainsAny(dir, " \t\n:,") {
+		return "", fmt.Errorf("the apps folder %q has a space, ':' or ',' in its path (set ROS_APPS_DIR to one without)", dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -86,6 +89,31 @@ func appFolder(dir, name string) (string, error) {
 	return realApp, nil
 }
 
+// readSmallFile reads a plain file of at most max bytes without following a link and without blocking: the agent may
+// swap the file for a link to /dev/zero, a FIFO or a terminal between any check and the read.
+func readSmallFile(p string, max int64) ([]byte, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > max {
+		return nil, errors.New("not a plain file, or too big")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, errors.New("too big")
+	}
+	return b, nil
+}
+
 // readManifest reads <dir>/<name>/ros-app.json (a regular file, never through a link) and checks it: the name matches
 // its folder, the port is a port.
 func readManifest(dir, name string) (AppManifest, error) {
@@ -98,9 +126,9 @@ func readManifest(dir, name string) (AppManifest, error) {
 	if fi, err := os.Lstat(mp); err != nil || !fi.Mode().IsRegular() || fi.Size() > 64<<10 {
 		return m, fmt.Errorf("no app %q (no %s/ros-app.json, or it isn't a plain file)", name, name)
 	}
-	b, err := os.ReadFile(mp)
+	b, err := readSmallFile(mp, 64<<10)
 	if err != nil {
-		return m, fmt.Errorf("no app %q (no %s/ros-app.json)", name, name)
+		return m, fmt.Errorf("no app %q (%s/ros-app.json: %v)", name, name, err)
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return m, fmt.Errorf("%s/ros-app.json can't be read: %v", name, err)
@@ -311,17 +339,20 @@ func (r *runnerCmd) appUp(ctx context.Context, dir, name string) int {
 			return r.fail("no_port", err.Error())
 		}
 		tried[hp] = true
-		// checked again right before mounting: the folder must still be a real folder inside dir
-		folder, err := appFolder(dir, name)
+		// The apps root is mounted, not the app's folder: the root is the person's own path (and a mount point in the
+		// boxes, so they can't rename it), while the app's folder is the agent's to swap for a link at any moment —
+		// Docker would resolve that link on this machine when the container starts. Links below the root resolve inside
+		// the container. The cost: an app can see the other apps, as the boxes already can.
+		root, err := filepath.EvalSymlinks(dir)
 		if err != nil {
-			return r.fail("bad_app", err.Error())
+			return r.fail("no_apps_dir", err.Error())
 		}
 		// Only the app's own folder, published on loopback only, on its own network (not the runner's or the boxes'),
 		// no Docker socket, no credentials, no privilege escalation.
 		args := []string{"run", "-d", "--init", "--name", appContainer(name),
 			"--label", "ros.app=" + name, "--label", "ros.app.port=" + strconv.Itoa(hp),
 			"--network", AppsNetwork, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
-			"--mount", "type=bind,src=" + folder + ",dst=/app", "-w", "/app",
+			"--mount", "type=bind,src=" + root + ",dst=" + BoxAppsDir, "-w", BoxAppsDir + "/" + name,
 			"--security-opt", "no-new-privileges", "--pids-limit", "1024", "--memory", "4g",
 			"-e", fmt.Sprintf("PORT=%d", m.Port),
 			image, "sh", "-c", cmd}
@@ -351,7 +382,7 @@ func (r *runnerCmd) appsMountWorks(ctx context.Context, dir, image string) error
 		image, "-c", "touch /x/.ros-probe"); err != nil {
 		return fmt.Errorf("Docker can't share %s with containers: %v", dir, err)
 	}
-	if _, err := os.Stat(probe); err != nil {
+	if fi, err := os.Lstat(probe); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Errorf("Docker didn't share %s with containers (add it to Docker's shared folders)", dir)
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -81,16 +82,16 @@ func TestAppUpRunsOnLoopbackWithOnlyItsFolder(t *testing.T) {
 	if v["url"] != "http://localhost:3001" {
 		t.Fatalf("url = %v", v["url"])
 	}
-	real, _ := filepath.EvalSymlinks(filepath.Join(dir, "todo"))
+	real, _ := filepath.EvalSymlinks(dir)
 	line := strings.Join((*calls)[index(*calls, "run")].args, " ")
-	for _, want := range []string{"-p 127.0.0.1:3001:3000", "--mount type=bind,src=" + real + ",dst=/app",
+	for _, want := range []string{"-p 127.0.0.1:3001:3000", "--mount type=bind,src=" + real + ",dst=/ros-apps", "-w /ros-apps/todo",
 		"--network ros-apps", "no-new-privileges", "ghcr.io/hvoguetech/ros-box:deps-abc",
 		"npm install && exec npm run dev", "--name ros-app-todo", "ros.app.port=3001"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("run args missing %q: %s", want, line)
 		}
 	}
-	if strings.Contains(line, "docker.sock") || strings.Contains(line, "0.0.0.0:") {
+	if strings.Contains(line, "docker.sock") || strings.Contains(line, "0.0.0.0:") || strings.Contains(line, "dst=/app,") {
 		t.Fatalf("app container gets more than its folder: %s", line)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "todo", ".ros-port")); err == nil {
@@ -214,5 +215,30 @@ func TestRunnerUpLeavesOutAMountDockerCantShare(t *testing.T) {
 	}
 	if !strings.Contains(out, "Apps won't be saved on this machine") {
 		t.Fatalf("no warning: %s", out)
+	}
+}
+
+func TestReadSmallFileRefusesLinksAndDevices(t *testing.T) {
+	d := t.TempDir()
+	ok := filepath.Join(d, "ok.json")
+	_ = os.WriteFile(ok, []byte(`{}`), 0o644)
+	if b, err := readSmallFile(ok, 64); err != nil || string(b) != "{}" {
+		t.Fatalf("plain file: %q %v", b, err)
+	}
+	link := filepath.Join(d, "link.json")
+	_ = os.Symlink("/dev/zero", link)
+	if _, err := readSmallFile(link, 64); err == nil {
+		t.Fatal("followed a link")
+	}
+	big := filepath.Join(d, "big.json")
+	_ = os.WriteFile(big, make([]byte, 100), 0o644)
+	if _, err := readSmallFile(big, 64); err == nil {
+		t.Fatal("read past the limit")
+	}
+	fifo := filepath.Join(d, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err == nil {
+		if _, err := readSmallFile(fifo, 64); err == nil {
+			t.Fatal("read a FIFO")
+		}
 	}
 }
