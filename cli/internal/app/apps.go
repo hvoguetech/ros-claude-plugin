@@ -20,9 +20,6 @@ import (
 // BoxAppsDir is where a run box sees this machine's apps folder (ros desktop spec §4.8, R6).
 const BoxAppsDir = "/ros-apps"
 
-// AppsNetwork is the Docker network apps run on: apart from the runner and the run boxes.
-const AppsNetwork = "ros-apps"
-
 // DefaultBoxImage runs an app when no run box shows which image this machine uses.
 const DefaultBoxImage = "ghcr.io/hvoguetech/ros-box:latest"
 
@@ -31,7 +28,14 @@ type AppManifest struct {
 	Name    string `json:"name"`
 	Port    int    `json:"port"`
 	Install string `json:"install,omitempty"`
-	Start   string `json:"start"`
+	// Deps is the folder inside the app that install fills (node_modules, .venv). Named, install runs again only when
+	// the dependency files change; unnamed, it runs on every start (it may install into the container).
+	Deps  string `json:"deps,omitempty"`
+	Start string `json:"start"`
+	// Services the app runs next to it: "postgres", "redis" (R7). The app gets DATABASE_URL / REDIS_URL.
+	Services []string `json:"services,omitempty"`
+	// Env are settings the app needs (API keys…): names only; the person fills the values in (ros-local app env).
+	Env []string `json:"env,omitempty"`
 }
 
 var appSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
@@ -142,6 +146,9 @@ func readManifest(dir, name string) (AppManifest, error) {
 	if strings.TrimSpace(m.Start) == "" {
 		return m, fmt.Errorf("%s/ros-app.json has no start command", name)
 	}
+	if err := checkServicesAndEnv(m); err != nil {
+		return m, err
+	}
 	return m, nil
 }
 
@@ -150,8 +157,9 @@ func readManifest(dir, name string) (AppManifest, error) {
 //	list            every app in ~/ros-apps and whether it runs
 //	up <name>       (re)start it on 127.0.0.1:<port>, picking up changes
 //	down <name>     stop it
-//	remove <name>   remove its container (the folder stays)
+//	remove <name>   remove its containers (the folder and its data stay; --data deletes the data too)
 //	logs <name>     its last output
+//	env <name> [set KEY | unset KEY]   its settings (a value is read from standard input)
 func (a *App) app(args []string) int {
 	sub := "list"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -163,14 +171,26 @@ func (a *App) app(args []string) int {
 	}
 	fs := a.flags("app " + sub)
 	asJSON := fs.Bool("json", false, "machine-readable output (for the desktop app)")
-	if err := fs.Parse(args); err != nil {
+	withData := fs.Bool("data", false, "remove: also delete the app's database, cache and settings")
+	// Flags may come after the words too (app env <name> set KEY --json): pull them out first.
+	var flagArgs, words []string
+	for _, x := range args {
+		if strings.HasPrefix(x, "-") {
+			flagArgs = append(flagArgs, x)
+		} else {
+			words = append(words, x)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
 	r := &runnerCmd{a: a, json: *asJSON}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if why := r.dockerReady(ctx); why != "" {
-		return r.fail("docker_unavailable", why)
+	if sub != "env" { // settings are files on this machine: no Docker needed
+		if why := r.dockerReady(ctx); why != "" {
+			return r.fail("docker_unavailable", why)
+		}
 	}
 	dir, err := a.appsDir()
 	if err != nil {
@@ -180,7 +200,7 @@ func (a *App) app(args []string) int {
 		return r.appList(ctx, dir)
 	}
 	if name == "" {
-		return r.fail("usage", "usage: ros-local app [list|up|down|remove|logs] <name>")
+		return r.fail("usage", "usage: ros-local app [list|up|down|remove|logs|env] <name>")
 	}
 	if !appSlug.MatchString(name) {
 		return r.fail("bad_name", fmt.Sprintf("%q isn't an app name", name))
@@ -192,13 +212,25 @@ func (a *App) app(args []string) int {
 		if _, err := r.docker(ctx, nil, "stop", appContainer(name)); err != nil && !isNoContainer(err) {
 			return r.fail("docker_failed", err.Error())
 		}
+		r.stopServices(ctx, name, false)
 		return r.out(map[string]any{"ok": true, "name": name, "state": "stopped"}, name+" is stopped.")
 	case "remove":
 		if _, err := r.docker(ctx, nil, "rm", "-f", appContainer(name)); err != nil && !isNoContainer(err) {
 			return r.fail("docker_failed", err.Error())
 		}
-		return r.out(map[string]any{"ok": true, "name": name, "removed": true},
-			fmt.Sprintf("%s's container is removed; its folder %s stays.", name, filepath.Join(dir, name)))
+		r.stopServices(ctx, name, true)
+		msg := fmt.Sprintf("%s's containers are removed; its folder %s and its data stay (--data deletes the data).",
+			name, filepath.Join(dir, name))
+		if *withData {
+			if err := r.dropData(ctx, name); err != nil {
+				return r.fail("data_not_removed", err.Error()+" (the containers are removed; run this again)")
+			}
+			msg = fmt.Sprintf("%s's containers, database, cache and settings are removed; its folder %s stays.",
+				name, filepath.Join(dir, name))
+		}
+		return r.out(map[string]any{"ok": true, "name": name, "removed": true, "data_removed": *withData}, msg)
+	case "env":
+		return r.appEnv(dir, name, words)
 	case "logs":
 		out, err := r.docker(ctx, nil, "logs", "--tail", "200", appContainer(name))
 		if err != nil {
@@ -206,7 +238,7 @@ func (a *App) app(args []string) int {
 		}
 		return r.out(map[string]any{"ok": true, "name": name, "logs": out}, strings.TrimRight(out, "\n"))
 	}
-	return r.fail("usage", "usage: ros-local app [list|up|down|remove|logs] <name>")
+	return r.fail("usage", "usage: ros-local app [list|up|down|remove|logs|env] <name>")
 }
 
 func isNoContainer(err error) bool {
@@ -214,12 +246,14 @@ func isNoContainer(err error) bool {
 }
 
 type appRow struct {
-	Name  string `json:"name"`
-	Dir   string `json:"dir"`
-	Port  int    `json:"port,omitempty"`
-	URL   string `json:"url,omitempty"`
-	State string `json:"state"`
-	Error string `json:"error,omitempty"`
+	Name       string   `json:"name"`
+	Dir        string   `json:"dir"`
+	Port       int      `json:"port,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	State      string   `json:"state"`
+	Error      string   `json:"error,omitempty"`
+	Services   []string `json:"services,omitempty"`
+	MissingEnv []string `json:"missing_env,omitempty"`
 }
 
 func (r *runnerCmd) appState(ctx context.Context, name string) string {
@@ -244,9 +278,10 @@ func (r *runnerCmd) appList(ctx context.Context, dir string) int {
 			continue // a folder still being built, or not an app
 		}
 		row := appRow{Name: e.Name(), Dir: filepath.Join(dir, e.Name())}
-		if _, err := readManifest(dir, e.Name()); err != nil {
+		if m, err := readManifest(dir, e.Name()); err != nil {
 			row.State, row.Error = "broken", err.Error()
 		} else {
+			row.Services, row.MissingEnv = m.Services, missingEnv(m)
 			row.State = r.appState(ctx, e.Name())
 			if p := r.appPort(ctx, e.Name()); p > 0 && row.State == "running" {
 				row.Port, row.URL = p, fmt.Sprintf("http://localhost:%d", p)
@@ -326,12 +361,30 @@ func (r *runnerCmd) appUp(ctx context.Context, dir, name string) int {
 	if _, err := r.docker(ctx, nil, "rm", "-f", appContainer(name)); err != nil && !isNoContainer(err) {
 		return r.fail("docker_failed", err.Error())
 	}
-	cmd := "exec " + m.Start
-	if strings.TrimSpace(m.Install) != "" {
-		cmd = m.Install + " && " + cmd
-	}
+	cmd := installThenStart(m)
 	image := r.boxImage(ctx)
-	_, _ = r.docker(ctx, nil, "network", "create", AppsNetwork) // exists already: fine
+	// Its own network (its database and cache are reachable only from it), then its services.
+	svcEnv, err := r.startServices(ctx, name, m.Services)
+	if err != nil {
+		return r.fail("services_failed", err.Error())
+	}
+	secrets, err := readSecrets(name)
+	if err != nil {
+		return r.fail("secrets_unreadable", err.Error())
+	}
+	folder, err := appFolder(dir, name)
+	if err != nil {
+		return r.fail("bad_app", err.Error())
+	}
+	// Values go to docker in its own environment and by name on the command line (-e NAME), so no secret or
+	// password shows in the process list.
+	env := append([]string{fmt.Sprintf("PORT=%d", m.Port), "ROS_DEPS_HASH=" + depsHash(folder, m)}, svcEnv...)
+	for _, k := range m.Env {
+		if v, ok := secrets[k]; ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	missing := missingEnv(m)
 	tried := map[int]bool{}
 	for attempt := 0; attempt < 5; attempt++ {
 		hp, err := hostPort(saved, m.Port, tried)
@@ -351,16 +404,23 @@ func (r *runnerCmd) appUp(ctx context.Context, dir, name string) int {
 		// no Docker socket, no credentials, no privilege escalation.
 		args := []string{"run", "-d", "--init", "--name", appContainer(name),
 			"--label", "ros.app=" + name, "--label", "ros.app.port=" + strconv.Itoa(hp),
-			"--network", AppsNetwork, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
+			"--network", networkFor(m), "-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
 			"--mount", "type=bind,src=" + root + ",dst=" + BoxAppsDir, "-w", BoxAppsDir + "/" + name,
-			"--security-opt", "no-new-privileges", "--pids-limit", "1024", "--memory", "4g",
-			"-e", fmt.Sprintf("PORT=%d", m.Port),
-			image, "sh", "-c", cmd}
-		_, err = r.docker(ctx, nil, args...)
+			"--security-opt", "no-new-privileges", "--pids-limit", "1024", "--memory", "4g"}
+		for _, kv := range env {
+			k, _, _ := strings.Cut(kv, "=")
+			args = append(args, "-e", k)
+		}
+		args = append(args, image, "sh", "-c", cmd)
+		_, err = r.docker(ctx, env, args...)
 		if err == nil {
 			url := fmt.Sprintf("http://localhost:%d", hp)
-			return r.out(map[string]any{"ok": true, "name": name, "state": "running", "port": hp, "url": url},
-				fmt.Sprintf("%s is starting at %s (logs: ros-local app logs %s).", name, url, name))
+			msg := fmt.Sprintf("%s is starting at %s (logs: ros-local app logs %s).", name, url, name)
+			if len(missing) > 0 {
+				msg += fmt.Sprintf(" Not set yet: %s (ros-local app env %s set NAME).", strings.Join(missing, ", "), name)
+			}
+			return r.out(map[string]any{"ok": true, "name": name, "state": "running", "port": hp, "url": url,
+				"services": m.Services, "missing_env": missing}, msg)
 		}
 		_, _ = r.docker(ctx, nil, "rm", "-f", appContainer(name))
 		if !strings.Contains(err.Error(), "already allocated") && !strings.Contains(err.Error(), "address already in use") {
