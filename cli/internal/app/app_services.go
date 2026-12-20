@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hvoguetech/ros-claude-plugin/cli/internal/config"
@@ -35,17 +36,50 @@ var envName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
 // reservedEnv are set by ros-local itself; an app can't declare or override them.
 var reservedEnv = map[string]bool{"PORT": true, "DATABASE_URL": true, "REDIS_URL": true, "PGHOST": true, "PGPORT": true,
-	"PGUSER": true, "PGPASSWORD": true, "PGDATABASE": true, "PATH": true, "HOME": true, "ROS_DEPS_HASH": true}
+	"PGUSER": true, "PGPASSWORD": true, "PGDATABASE": true, "PATH": true, "HOME": true, "ROS_DEPS_HASH": true,
+	"TMPDIR": true, "NO_PROXY": true, "ALL_PROXY": true, "SHELL": true, "USER": true}
+
+// isReservedEnv: ros-local's own names, and names the docker program itself reads (values reach the app through
+// docker's own environment, so DOCKER_HOST or HTTPS_PROXY would change where and how docker runs).
+func isReservedEnv(k string) bool {
+	if reservedEnv[k] || strings.HasSuffix(k, "_PROXY") {
+		return true
+	}
+	for _, p := range []string{"DOCKER_", "BUILDKIT_", "COMPOSE_", "DYLD_", "LD_", "SSL_CERT_", "ROS_"} {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
 
 const maxAppEnv = 30
 
 // depFiles are the files whose change means the app's install must run again.
-var depFiles = []string{"package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
-	"bun.lockb", "requirements.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock", "go.sum"}
+var depFiles = map[string]bool{"package.json": true, "package-lock.json": true, "npm-shrinkwrap.json": true,
+	"yarn.lock": true, "pnpm-lock.yaml": true, "bun.lockb": true, "requirements.txt": true, "pyproject.toml": true,
+	"poetry.lock": true, "uv.lock": true, "Pipfile": true, "Pipfile.lock": true, "Gemfile.lock": true, "go.sum": true}
 
-func appNetwork(name string) string            { return "ros-app-" + name }
-func serviceContainer(name, svc string) string { return "ros-app-" + name + "-" + svc }
-func serviceVolume(name, svc string) string    { return "ros-app-" + name + "-" + svc }
+// depsSkip are folders depsHash doesn't look in (installed packages, build output, history).
+var depsSkip = map[string]bool{"node_modules": true, ".venv": true, "venv": true, ".git": true, ".ros": true,
+	"dist": true, "build": true, ".next": true, "__pycache__": true, "vendor": true}
+
+// SharedAppsNetwork is the network apps without services run on, as before R7. Apps with a database or cache get one
+// network each (made only for them: Docker has room for a few dozen networks).
+const SharedAppsNetwork = "ros-apps"
+
+// Service containers, volumes and networks carry a prefix no app container has ("ros-app-<name>"), and "_", which an
+// app name can't contain, so no app's name can ever be another app's service.
+func appNetwork(name string) string            { return "ros-appnet-" + name }
+func serviceContainer(name, svc string) string { return "ros-svc-" + name + "_" + svc }
+func serviceVolume(name, svc string) string    { return "ros-svc-" + name + "_" + svc }
+
+func networkFor(m AppManifest) string {
+	if len(m.Services) == 0 {
+		return SharedAppsNetwork
+	}
+	return appNetwork(m.Name)
+}
 
 func checkServicesAndEnv(m AppManifest) error {
 	seen := map[string]bool{}
@@ -58,12 +92,18 @@ func checkServicesAndEnv(m AppManifest) error {
 		}
 		seen[s] = true
 	}
+	if m.Deps != "" {
+		if strings.Contains(m.Deps, "/") || strings.HasPrefix(m.Deps, ".ros") || m.Deps == "." || m.Deps == ".." ||
+			!regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`).MatchString(m.Deps) {
+			return fmt.Errorf("%s/ros-app.json deps %q isn't a folder name in the app (e.g. node_modules, .venv)", m.Name, m.Deps)
+		}
+	}
 	if len(m.Env) > maxAppEnv {
 		return fmt.Errorf("%s/ros-app.json declares more than %d settings", m.Name, maxAppEnv)
 	}
 	for _, e := range m.Env {
-		if !envName.MatchString(e) || reservedEnv[e] {
-			return fmt.Errorf("%s/ros-app.json declares %q: a setting is UPPER_CASE and not one ros-local sets itself", m.Name, e)
+		if !envName.MatchString(e) || isReservedEnv(e) {
+			return fmt.Errorf("%s/ros-app.json declares %q: a setting is UPPER_CASE and not one ros-local or docker uses", m.Name, e)
 		}
 	}
 	return nil
@@ -103,11 +143,28 @@ func readSecrets(name string) (map[string]string, error) {
 	sc.Buffer(make([]byte, 64<<10), 256<<10)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), "=")
-		if ok && envName.MatchString(k) && !reservedEnv[k] {
+		if ok && envName.MatchString(k) && !isReservedEnv(k) {
 			out[k] = v
 		}
 	}
 	return out, nil
+}
+
+// lockState holds the app's state lock (one ros-local changes its settings at a time); call the returned func to free it.
+func lockState(name string) (func(), error) {
+	d, err := appState(name, true)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(d, ".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 }
 
 func writeSecrets(name string, vals map[string]string) error {
@@ -124,67 +181,142 @@ func writeSecrets(name string, vals map[string]string) error {
 	for _, k := range keys {
 		fmt.Fprintf(&b, "%s=%s\n", k, vals[k])
 	}
-	tmp := filepath.Join(d, ".secrets.env.tmp")
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+	f, err := os.CreateTemp(d, ".secrets-*.tmp") // 0600
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(d, "secrets.env"))
+	tmp := f.Name()
+	if _, err := f.WriteString(b.String()); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(d, "secrets.env")); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
-// dbPassword is the app's Postgres password, made once and kept in its state folder.
-func dbPassword(name string) (string, error) {
+// dbPassword is the app's Postgres password, made once (with its database) and kept in its state folder. A database
+// that exists without its password can't be opened, so that is an error with the way out, never a new password.
+func (r *runnerCmd) dbPassword(ctx context.Context, name string) (string, error) {
 	d, err := appState(name, true)
 	if err != nil {
 		return "", err
 	}
 	p := filepath.Join(d, "postgres-password")
-	if b, err := readSmallFile(p, 256); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
-		return strings.TrimSpace(string(b)), nil
+	reset := fmt.Sprintf("ros-local app remove %s --data starts it again empty", name)
+	b, err := readSmallFile(p, 256)
+	if err == nil {
+		if pw := strings.TrimSpace(string(b)); len(pw) >= 16 {
+			return pw, nil
+		}
+		return "", fmt.Errorf("%s is damaged, so the database can't be opened (%s)", p, reset)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	if _, err := r.docker(ctx, nil, "volume", "inspect", serviceVolume(name, "postgres")); err == nil {
+		return "", fmt.Errorf("%s's database exists but its password (%s) is gone (%s)", name, p, reset)
 	}
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	pw := hex.EncodeToString(raw)
-	if err := os.WriteFile(p, []byte(pw+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if errors.Is(err, fs.ErrExist) { // another ros-local made it just now
+		return r.dbPassword(ctx, name)
+	}
+	if err != nil {
 		return "", err
+	}
+	_, werr := f.WriteString(pw + "\n")
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(p)
+		return "", werr
 	}
 	return pw, nil
 }
 
-// depsHash fingerprints the app's dependency files (read without following links), "" when it has none.
-func depsHash(folder string) string {
-	h := sha256.New()
-	any := false
-	for _, f := range depFiles {
-		b, err := readSmallFile(filepath.Join(folder, f), 16<<20)
-		if err != nil {
-			continue
-		}
-		any = true
-		fmt.Fprintf(h, "%s\x00%d\x00", f, len(b))
-		h.Write(b)
+// depsHash fingerprints what the app's install depends on: the install command, its deps folder and its dependency
+// files up to three folders deep (read without following links). "" means install always runs: the manifest names no
+// deps folder (the install may put packages in the container, which a restart throws away), or the app is too big
+// to look through.
+func depsHash(folder string, m AppManifest) string {
+	if m.Deps == "" || strings.TrimSpace(m.Install) == "" {
+		return ""
 	}
-	if !any {
+	h := sha256.New()
+	fmt.Fprintf(h, "install\x00%s\x00deps\x00%s\x00", m.Install, m.Deps)
+	seen := 0
+	var walk func(rel string, depth int) bool
+	walk = func(rel string, depth int) bool {
+		entries, err := os.ReadDir(filepath.Join(folder, rel)) // sorted; DirEntry is lstat: links aren't followed
+		if err != nil {
+			return true
+		}
+		for _, e := range entries {
+			if seen++; seen > 5000 {
+				return false
+			}
+			p := filepath.Join(rel, e.Name())
+			switch {
+			case e.IsDir() && depth < 3 && !depsSkip[e.Name()] && e.Name() != m.Deps:
+				if !walk(p, depth+1) {
+					return false
+				}
+			case e.Type().IsRegular() && depFiles[e.Name()]:
+				b, err := readSmallFile(filepath.Join(folder, p), 16<<20)
+				if err != nil {
+					return false
+				}
+				fmt.Fprintf(h, "%s\x00%d\x00", p, len(b))
+				h.Write(b)
+			}
+		}
+		return true
+	}
+	if !walk(".", 0) {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-// installThenStart runs install only when the dependency files changed since the last install that worked (a marker
-// in the app's .ros folder), then the start command.
+// installThenStart runs install only when what it depends on changed since the last install that worked (a marker in
+// the app's .ros folder, only when the manifest names its deps folder), then the start command.
 func installThenStart(m AppManifest) string {
 	start := "exec " + m.Start
 	if strings.TrimSpace(m.Install) == "" {
 		return start
 	}
-	return `if [ -z "$ROS_DEPS_HASH" ] || [ "$(cat .ros/installed 2>/dev/null)" != "$ROS_DEPS_HASH" ]; then ` +
+	// The deps folder is checked where install fills it: packages removed (or never installed) mean install.
+	gone := ""
+	if m.Deps != "" {
+		gone = `[ ! -d '` + m.Deps + `' ] || `
+	}
+	return `if [ -z "$ROS_DEPS_HASH" ] || ` + gone + `[ "$(cat .ros/installed 2>/dev/null)" != "$ROS_DEPS_HASH" ]; then ` +
 		"(" + m.Install + `) && mkdir -p .ros && printf %s "$ROS_DEPS_HASH" > .ros/installed || exit 1; fi; ` + start
 }
 
 // startServices makes the app's network and starts the services it asked for (creating them the first time); it
 // returns the environment the app gets for them, NAME=VALUE (passed to docker by name, never on its command line).
 func (r *runnerCmd) startServices(ctx context.Context, name string, services []string) ([]string, error) {
+	if len(services) == 0 {
+		if _, err := r.docker(ctx, nil, "network", "create", SharedAppsNetwork); err != nil &&
+			!strings.Contains(err.Error(), "already exists") {
+			return nil, fmt.Errorf("couldn't make the apps network: %v", err)
+		}
+		return nil, nil
+	}
 	if _, err := r.docker(ctx, nil, "network", "create", "--label", "ros.app="+name, appNetwork(name)); err != nil &&
 		!strings.Contains(err.Error(), "already exists") {
 		return nil, fmt.Errorf("couldn't make %s's network: %v", name, err)
@@ -200,7 +332,7 @@ func (r *runnerCmd) startServices(ctx context.Context, name string, services []s
 			"--security-opt", "no-new-privileges", "--memory", "1g", "--pids-limit", "512"}
 		switch svc {
 		case "postgres":
-			pw, err := dbPassword(name)
+			pw, err := r.dbPassword(ctx, name)
 			if err != nil {
 				return nil, fmt.Errorf("couldn't keep %s's database password: %v", name, err)
 			}
@@ -212,8 +344,13 @@ func (r *runnerCmd) startServices(ctx context.Context, name string, services []s
 			args = append(args, spec.Image, "redis-server", "--appendonly", "yes")
 			env = append(env, "REDIS_URL=redis://redis:6379")
 		}
-		if out, err := r.docker(ctx, nil, "inspect", "--format", "{{.State.Status}}", c); err == nil {
-			if strings.TrimSpace(out) != "running" {
+		if out, err := r.docker(ctx, nil, "inspect", "--format",
+			`{{index .Config.Labels "ros.app"}}|{{index .Config.Labels "ros.app.service"}}|{{.State.Status}}`, c); err == nil {
+			parts := strings.SplitN(strings.TrimSpace(out), "|", 3)
+			if len(parts) != 3 || parts[0] != name || parts[1] != svc {
+				return nil, fmt.Errorf("a container named %s exists but isn't %s's %s: remove it (docker rm -f %s)", c, name, svc, c)
+			}
+			if parts[2] != "running" {
 				if _, err := r.docker(ctx, nil, "start", c); err != nil {
 					return nil, fmt.Errorf("couldn't start %s's %s: %v", name, svc, err)
 				}
@@ -255,6 +392,11 @@ func (r *runnerCmd) waitPostgres(ctx context.Context, c string) error {
 // stopServices stops (or removes) the app's service containers; removing also drops its network.
 func (r *runnerCmd) stopServices(ctx context.Context, name string, remove bool) {
 	for svc := range appServices {
+		out, err := r.docker(ctx, nil, "inspect", "--format",
+			`{{index .Config.Labels "ros.app"}}|{{index .Config.Labels "ros.app.service"}}`, serviceContainer(name, svc))
+		if err != nil || strings.TrimSpace(out) != name+"|"+svc {
+			continue // none, or not this app's
+		}
 		if remove {
 			_, _ = r.docker(ctx, nil, "rm", "-f", serviceContainer(name, svc))
 		} else {
@@ -266,31 +408,45 @@ func (r *runnerCmd) stopServices(ctx context.Context, name string, remove bool) 
 	}
 }
 
-// dropData deletes the app's service volumes and its state folder (secrets, database password). The folder stays.
-func (r *runnerCmd) dropData(ctx context.Context, name string) {
+// dropData deletes the app's service volumes, then its state folder (secrets, database password) — only once the
+// volumes are gone, so a database is never left without its password. The app's folder stays.
+func (r *runnerCmd) dropData(ctx context.Context, name string) error {
 	for svc := range appServices {
-		_, _ = r.docker(ctx, nil, "volume", "rm", "-f", serviceVolume(name, svc))
+		if _, err := r.docker(ctx, nil, "volume", "rm", serviceVolume(name, svc)); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "no such volume") {
+			return fmt.Errorf("couldn't delete %s's %s data: %v", name, svc, err)
+		}
 	}
-	if d, err := appState(name, false); err == nil {
-		_ = os.RemoveAll(d)
+	d, err := appState(name, false)
+	if err != nil {
+		return err
 	}
+	return os.RemoveAll(d)
 }
 
 // appEnv is `ros-local app env <name> [set KEY | unset KEY]`: the settings an app declared and which are filled in.
 // A value is read from standard input, never from the command line (it would show in the process list).
 func (r *runnerCmd) appEnv(dir, name string, args []string) int {
 	m, err := readManifest(dir, name)
-	if err != nil {
+	if err != nil && len(args) >= 1 && args[0] == "set" {
 		return r.fail("bad_app", err.Error())
 	}
+	if err != nil {
+		m = AppManifest{Name: name} // still list or clear what is kept
+	}
+	unlock, err := lockState(name)
+	if err != nil {
+		return r.fail("secrets_unwritable", err.Error())
+	}
+	defer unlock()
 	vals, err := readSecrets(name)
 	if err != nil {
 		return r.fail("secrets_unreadable", err.Error())
 	}
 	if len(args) >= 2 && (args[0] == "set" || args[0] == "unset") {
 		key := args[1]
-		if !envName.MatchString(key) || reservedEnv[key] {
-			return r.fail("bad_key", fmt.Sprintf("%q isn't a setting name (UPPER_CASE, not one ros-local sets)", key))
+		if !envName.MatchString(key) || isReservedEnv(key) {
+			return r.fail("bad_key", fmt.Sprintf("%q isn't a setting name (UPPER_CASE, not one ros-local or docker uses)", key))
 		}
 		if args[0] == "unset" {
 			delete(vals, key)

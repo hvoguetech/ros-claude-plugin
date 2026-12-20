@@ -28,7 +28,10 @@ type AppManifest struct {
 	Name    string `json:"name"`
 	Port    int    `json:"port"`
 	Install string `json:"install,omitempty"`
-	Start   string `json:"start"`
+	// Deps is the folder inside the app that install fills (node_modules, .venv). Named, install runs again only when
+	// the dependency files change; unnamed, it runs on every start (it may install into the container).
+	Deps  string `json:"deps,omitempty"`
+	Start string `json:"start"`
 	// Services the app runs next to it: "postgres", "redis" (R7). The app gets DATABASE_URL / REDIS_URL.
 	Services []string `json:"services,omitempty"`
 	// Env are settings the app needs (API keys…): names only; the person fills the values in (ros-local app env).
@@ -184,8 +187,10 @@ func (a *App) app(args []string) int {
 	r := &runnerCmd{a: a, json: *asJSON}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if why := r.dockerReady(ctx); why != "" {
-		return r.fail("docker_unavailable", why)
+	if sub != "env" { // settings are files on this machine: no Docker needed
+		if why := r.dockerReady(ctx); why != "" {
+			return r.fail("docker_unavailable", why)
+		}
 	}
 	dir, err := a.appsDir()
 	if err != nil {
@@ -217,7 +222,9 @@ func (a *App) app(args []string) int {
 		msg := fmt.Sprintf("%s's containers are removed; its folder %s and its data stay (--data deletes the data).",
 			name, filepath.Join(dir, name))
 		if *withData {
-			r.dropData(ctx, name)
+			if err := r.dropData(ctx, name); err != nil {
+				return r.fail("data_not_removed", err.Error()+" (the containers are removed; run this again)")
+			}
 			msg = fmt.Sprintf("%s's containers, database, cache and settings are removed; its folder %s stays.",
 				name, filepath.Join(dir, name))
 		}
@@ -371,7 +378,7 @@ func (r *runnerCmd) appUp(ctx context.Context, dir, name string) int {
 	}
 	// Values go to docker in its own environment and by name on the command line (-e NAME), so no secret or
 	// password shows in the process list.
-	env := append([]string{fmt.Sprintf("PORT=%d", m.Port), "ROS_DEPS_HASH=" + depsHash(folder)}, svcEnv...)
+	env := append([]string{fmt.Sprintf("PORT=%d", m.Port), "ROS_DEPS_HASH=" + depsHash(folder, m)}, svcEnv...)
 	for _, k := range m.Env {
 		if v, ok := secrets[k]; ok {
 			env = append(env, k+"="+v)
@@ -397,7 +404,7 @@ func (r *runnerCmd) appUp(ctx context.Context, dir, name string) int {
 		// no Docker socket, no credentials, no privilege escalation.
 		args := []string{"run", "-d", "--init", "--name", appContainer(name),
 			"--label", "ros.app=" + name, "--label", "ros.app.port=" + strconv.Itoa(hp),
-			"--network", appNetwork(name), "-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
+			"--network", networkFor(m), "-p", fmt.Sprintf("127.0.0.1:%d:%d", hp, m.Port),
 			"--mount", "type=bind,src=" + root + ",dst=" + BoxAppsDir, "-w", BoxAppsDir + "/" + name,
 			"--security-opt", "no-new-privileges", "--pids-limit", "1024", "--memory", "4g"}
 		for _, kv := range env {

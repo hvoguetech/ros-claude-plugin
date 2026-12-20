@@ -25,18 +25,37 @@ func writeApp(t *testing.T, dir, folder, manifest string) {
 // fakeAppDocker plays Docker for `app`: `running` maps app containers up to their published host port.
 func (h *harness) fakeAppDocker(running map[string]int) *[]dockerCall {
 	calls := &[]dockerCall{}
+	labels := map[string][2]string{} // container → ros.app, ros.app.service
+	volumes := map[string]bool{}
 	h.docker = func(env []string, args ...string) (string, error) {
 		*calls = append(*calls, dockerCall{env, args})
 		switch args[0] {
 		case "info":
 			return "29.0.0\n", nil
+		case "volume":
+			switch args[1] {
+			case "inspect":
+				if !volumes[args[2]] {
+					return "", errors.New("Error: No such volume: " + args[2])
+				}
+			case "rm":
+				delete(volumes, args[2])
+			}
+			return "", nil
 		case "inspect":
-			p, ok := running[args[len(args)-1]]
+			c := args[len(args)-1]
+			p, ok := running[c]
 			if !ok {
 				return "", errNoContainer
 			}
-			if strings.Contains(strings.Join(args, " "), "ros.app.port") {
+			f := strings.Join(args, " ")
+			switch {
+			case strings.Contains(f, "ros.app.port"):
 				return fmt.Sprintf("%d\n", p), nil
+			case strings.Contains(f, "ros.app.service") && strings.Contains(f, "State.Status"):
+				return labels[c][0] + "|" + labels[c][1] + "|running\n", nil
+			case strings.Contains(f, "ros.app.service"):
+				return labels[c][0] + "|" + labels[c][1] + "\n", nil
 			}
 			return "running\n", nil
 		case "ps":
@@ -49,6 +68,21 @@ func (h *harness) fakeAppDocker(running map[string]int) *[]dockerCall {
 				}
 				if a == "--label" && strings.HasPrefix(args[i+1], "ros.app.port=") {
 					port, _ = strconv.Atoi(strings.TrimPrefix(args[i+1], "ros.app.port="))
+				}
+			}
+			for i, a := range args {
+				if a == "--label" && strings.HasPrefix(args[i+1], "ros.app=") {
+					l := labels[name]
+					l[0] = strings.TrimPrefix(args[i+1], "ros.app=")
+					labels[name] = l
+				}
+				if a == "--label" && strings.HasPrefix(args[i+1], "ros.app.service=") {
+					l := labels[name]
+					l[1] = strings.TrimPrefix(args[i+1], "ros.app.service=")
+					labels[name] = l
+				}
+				if a == "--mount" && strings.HasPrefix(args[i+1], "type=volume,src=") {
+					volumes[strings.SplitN(strings.TrimPrefix(args[i+1], "type=volume,src="), ",", 2)[0]] = true
 				}
 			}
 			if h.allocated[port] {
@@ -85,7 +119,7 @@ func TestAppUpRunsOnLoopbackWithOnlyItsFolder(t *testing.T) {
 	real, _ := filepath.EvalSymlinks(dir)
 	line := strings.Join((*calls)[index(*calls, "run")].args, " ")
 	for _, want := range []string{"-p 127.0.0.1:3001:3000", "--mount type=bind,src=" + real + ",dst=/ros-apps", "-w /ros-apps/todo",
-		"--network ros-app-todo", "no-new-privileges", "ghcr.io/hvoguetech/ros-box:deps-abc",
+		"--network ros-apps ", "no-new-privileges", "ghcr.io/hvoguetech/ros-box:deps-abc",
 		"(npm install) && mkdir -p .ros", "exec npm run dev", "--name ros-app-todo", "ros.app.port=3001"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("run args missing %q: %s", want, line)
@@ -268,14 +302,14 @@ func TestAppWithADatabaseAndCacheGetsThemOnItsOwnNetworkWithNoSecretOnTheCommand
 	if !strings.Contains(out, `"missing_env":["STRIPE_KEY"]`) {
 		t.Fatalf("missing setting not reported: %s", out)
 	}
-	pg := runsOf(*calls, "ros-app-shop-postgres")
-	rd := runsOf(*calls, "ros-app-shop-redis")
+	pg := runsOf(*calls, "ros-svc-shop_postgres")
+	rd := runsOf(*calls, "ros-svc-shop_redis")
 	app := runsOf(*calls, "ros-app-shop")
 	if len(pg) != 1 || len(rd) != 1 || len(app) != 1 {
 		t.Fatalf("runs: pg %d redis %d app %d", len(pg), len(rd), len(app))
 	}
 	pgLine := strings.Join(pg[0].args, " ")
-	for _, want := range []string{"--network ros-app-shop", "--network-alias postgres", "src=ros-app-shop-postgres,dst=/var/lib/postgresql/data",
+	for _, want := range []string{"--network ros-appnet-shop", "--network-alias postgres", "src=ros-svc-shop_postgres,dst=/var/lib/postgresql/data",
 		"-e POSTGRES_PASSWORD", "postgres:16-alpine", "no-new-privileges"} {
 		if !strings.Contains(pgLine, want) {
 			t.Fatalf("postgres args missing %q: %s", want, pgLine)
@@ -294,7 +328,7 @@ func TestAppWithADatabaseAndCacheGetsThemOnItsOwnNetworkWithNoSecretOnTheCommand
 		t.Fatalf("no generated password: %v", pg[0].env)
 	}
 	appLine := strings.Join(app[0].args, " ")
-	if !strings.Contains(appLine, "-e DATABASE_URL") || !strings.Contains(appLine, "-e REDIS_URL") || !strings.Contains(appLine, "--network ros-app-shop") {
+	if !strings.Contains(appLine, "-e DATABASE_URL") || !strings.Contains(appLine, "-e REDIS_URL") || !strings.Contains(appLine, "--network ros-appnet-shop") {
 		t.Fatalf("app args: %s", appLine)
 	}
 	for _, c := range *calls {
@@ -307,7 +341,7 @@ func TestAppWithADatabaseAndCacheGetsThemOnItsOwnNetworkWithNoSecretOnTheCommand
 	}
 	// up again: the database keeps its password and container (not created twice)
 	h.run("", "app", "up", "shop", "--json")
-	if n := len(runsOf(*calls, "ros-app-shop-postgres")); n != 1 {
+	if n := len(runsOf(*calls, "ros-svc-shop_postgres")); n != 1 {
 		t.Fatalf("postgres created %d times", n)
 	}
 	app2 := runsOf(*calls, "ros-app-shop")
@@ -380,8 +414,9 @@ func TestAppRemoveKeepsDataUnlessAsked(t *testing.T) {
 	calls := h.fakeAppDocker(map[string]int{})
 	h.run("", "app", "up", "shop", "--json")
 	d, _ := appState("shop", false)
+	before := len(*calls)
 	h.run("", "app", "remove", "shop", "--json")
-	for _, c := range *calls {
+	for _, c := range (*calls)[before:] {
 		if c.args[0] == "volume" {
 			t.Fatalf("plain remove dropped data: %v", c.args)
 		}
@@ -398,7 +433,7 @@ func TestAppRemoveKeepsDataUnlessAsked(t *testing.T) {
 	}
 	found := false
 	for _, c := range *calls {
-		if strings.Join(c.args, " ") == "volume rm -f ros-app-shop-postgres" {
+		if strings.Join(c.args, " ") == "volume rm ros-svc-shop_postgres" {
 			found = true
 		}
 	}
@@ -412,23 +447,97 @@ func TestAppRemoveKeepsDataUnlessAsked(t *testing.T) {
 
 func TestDepsHashFollowsTheDependencyFilesOnly(t *testing.T) {
 	d := t.TempDir()
-	if depsHash(d) != "" {
-		t.Fatal("no dependency files: no hash")
-	}
+	m := AppManifest{Name: "x", Install: "npm ci", Deps: "node_modules"}
 	_ = os.WriteFile(filepath.Join(d, "package.json"), []byte(`{"a":1}`), 0o644)
-	h1 := depsHash(d)
+	_ = os.Mkdir(filepath.Join(d, "node_modules"), 0o755)
+	if depsHash(d, AppManifest{Name: "x", Install: "pip install -r requirements.txt"}) != "" {
+		t.Fatal("no deps folder named: install runs every time (it may install into the container)")
+	}
+	h1 := depsHash(d, m)
+	if h1 == "" {
+		t.Fatal("no hash")
+	}
 	_ = os.WriteFile(filepath.Join(d, "server.js"), []byte("code"), 0o644)
-	if depsHash(d) != h1 {
-		t.Fatal("a code change must not re-run install")
+	_ = os.WriteFile(filepath.Join(d, "node_modules", "package.json"), []byte("x"), 0o644)
+	if depsHash(d, m) != h1 {
+		t.Fatal("a code change, or the installed packages, must not re-run install")
+	}
+	_ = os.MkdirAll(filepath.Join(d, "web"), 0o755)
+	_ = os.WriteFile(filepath.Join(d, "web", "package.json"), []byte(`{"b":1}`), 0o644)
+	h2 := depsHash(d, m)
+	if h2 == h1 {
+		t.Fatal("a dependency file in a sub-folder must count")
 	}
 	_ = os.WriteFile(filepath.Join(d, "package.json"), []byte(`{"a":2}`), 0o644)
-	if depsHash(d) == h1 {
+	if depsHash(d, m) == h2 {
 		t.Fatal("a dependency change must re-run install")
 	}
-	_ = os.Remove(filepath.Join(d, "package.json"))
-	_ = os.Symlink("/etc/hosts", filepath.Join(d, "package.json"))
-	if depsHash(d) != "" {
+	if depsHash(d, AppManifest{Name: "x", Install: "npm ci && npm run build", Deps: "node_modules"}) == depsHash(d, m) {
+		t.Fatal("a changed install command must re-run install")
+	}
+	h3 := depsHash(d, m)
+	_ = os.Symlink("/etc/hosts", filepath.Join(d, "requirements.txt"))
+	if depsHash(d, m) != h3 {
 		t.Fatal("a link must not be followed")
+	}
+	if c := installThenStart(m); !strings.Contains(c, `[ ! -d 'node_modules' ] || `) {
+		t.Fatalf("packages removed must mean install: %s", c)
+	}
+}
+
+func TestServiceNamesNeverMatchAnApp(t *testing.T) {
+	h := newHarness(t)
+	dir := h.env["ROS_APPS_DIR"]
+	writeApp(t, dir, "foo", `{"name":"foo","port":3000,"start":"x","services":["postgres"]}`)
+	writeApp(t, dir, "foo-postgres", `{"name":"foo-postgres","port":3001,"start":"x"}`)
+	writeApp(t, dir, "plain", `{"name":"plain","port":3002,"start":"x"}`)
+	running := map[string]int{}
+	calls := h.fakeAppDocker(running)
+	if code, out, _ := h.run("", "app", "up", "foo", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	if code, out, _ := h.run("", "app", "up", "foo-postgres", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	if _, ok := running[serviceContainer("foo", "postgres")]; !ok {
+		t.Fatal("starting foo-postgres removed foo's database")
+	}
+	h.run("", "app", "up", "plain", "--json")
+	if l := strings.Join(runsOf(*calls, "ros-app-plain")[0].args, " "); !strings.Contains(l, "--network ros-apps ") {
+		t.Fatalf("an app without services must share the apps network (no network per app): %s", l)
+	}
+	// a container with the service's name that isn't this app's is refused, not reused
+	running["ros-svc-bar_postgres"] = 0
+	writeApp(t, dir, "bar", `{"name":"bar","port":3003,"start":"x","services":["postgres"]}`)
+	if code, out, _ := h.run("", "app", "up", "bar", "--json"); code == 0 || !strings.Contains(out, "isn't bar's postgres") {
+		t.Fatalf("foreign container reused: %s", out)
+	}
+}
+
+func TestDockerSettingNamesAreRefused(t *testing.T) {
+	for _, k := range []string{"DOCKER_HOST", "HTTPS_PROXY", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "SSL_CERT_FILE", "ROS_X", "PATH"} {
+		if !isReservedEnv(k) {
+			t.Fatal(k)
+		}
+	}
+	if isReservedEnv("STRIPE_KEY") {
+		t.Fatal("STRIPE_KEY")
+	}
+}
+
+func TestLostDatabasePasswordIsAnErrorNotANewPassword(t *testing.T) {
+	h := newHarness(t)
+	dir := h.env["ROS_APPS_DIR"]
+	writeApp(t, dir, "shop", `{"name":"shop","port":3000,"start":"x","services":["postgres"]}`)
+	h.fakeAppDocker(map[string]int{})
+	if code, out, _ := h.run("", "app", "up", "shop", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	d, _ := appState("shop", false)
+	_ = os.Remove(filepath.Join(d, "postgres-password"))
+	code, out, _ := h.run("", "app", "up", "shop", "--json")
+	if code == 0 || !strings.Contains(out, "password") || !strings.Contains(out, "--data") {
+		t.Fatalf("expected a lost-password error: %s", out)
 	}
 }
 
