@@ -550,3 +550,62 @@ func TestInstallRunsOnlyWhenTheHashChanged(t *testing.T) {
 		t.Fatal("no install: just start")
 	}
 }
+
+func TestAServiceTheAppNoLongerAsksForIsRemovedButItsDataKept(t *testing.T) {
+	h := newHarness(t)
+	dir := h.env["ROS_APPS_DIR"]
+	writeApp(t, dir, "shop", `{"name":"shop","port":3000,"start":"x","services":["postgres","redis"]}`)
+	running := map[string]int{}
+	calls := h.fakeAppDocker(running)
+	h.run("", "app", "up", "shop", "--json")
+	writeApp(t, dir, "shop", `{"name":"shop","port":3000,"start":"x","services":["postgres"]}`)
+	if code, out, _ := h.run("", "app", "up", "shop", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	if _, ok := running["ros-svc-shop_redis"]; ok {
+		t.Fatal("redis left running")
+	}
+	if _, ok := running["ros-svc-shop_postgres"]; !ok {
+		t.Fatal("postgres removed")
+	}
+	for _, c := range *calls {
+		if c.args[0] == "volume" && c.args[1] == "rm" {
+			t.Fatalf("data dropped: %v", c.args)
+		}
+	}
+}
+
+func TestADockerHiccupNeverMakesANewDatabasePassword(t *testing.T) {
+	h := newHarness(t)
+	dir := h.env["ROS_APPS_DIR"]
+	writeApp(t, dir, "shop", `{"name":"shop","port":3000,"start":"x","services":["postgres"]}`)
+	running := map[string]int{}
+	h.fakeAppDocker(running)
+	inner := h.docker
+	h.docker = func(env []string, args ...string) (string, error) {
+		if args[0] == "volume" && args[1] == "inspect" {
+			return "", errors.New("Cannot connect to the Docker daemon")
+		}
+		return inner(env, args...)
+	}
+	code, out, _ := h.run("", "app", "up", "shop", "--json")
+	if code == 0 || !strings.Contains(out, "couldn't check") {
+		t.Fatalf("expected a refusal: %s", out)
+	}
+	d, _ := appState("shop", false)
+	if _, err := os.Stat(filepath.Join(d, "postgres-password")); err == nil {
+		t.Fatal("a password was made without knowing whether the database exists")
+	}
+}
+
+func TestListingSettingsCreatesNothing(t *testing.T) {
+	h := newHarness(t)
+	dir := h.env["ROS_APPS_DIR"]
+	writeApp(t, dir, "shop", `{"name":"shop","port":3000,"start":"x","env":["K"]}`)
+	h.fakeAppDocker(map[string]int{})
+	h.run("", "app", "env", "shop", "--json")
+	d, _ := appState("shop", false)
+	if _, err := os.Stat(d); err == nil {
+		t.Fatal("listing made the state folder")
+	}
+}

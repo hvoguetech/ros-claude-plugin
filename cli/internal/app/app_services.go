@@ -223,6 +223,8 @@ func (r *runnerCmd) dbPassword(ctx context.Context, name string) (string, error)
 	}
 	if _, err := r.docker(ctx, nil, "volume", "inspect", serviceVolume(name, "postgres")); err == nil {
 		return "", fmt.Errorf("%s's database exists but its password (%s) is gone (%s)", name, p, reset)
+	} else if !strings.Contains(strings.ToLower(err.Error()), "no such volume") {
+		return "", fmt.Errorf("couldn't check %s's database: %v", name, err) // never a new password on a hiccup
 	}
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
@@ -230,7 +232,13 @@ func (r *runnerCmd) dbPassword(ctx context.Context, name string) (string, error)
 	}
 	pw := hex.EncodeToString(raw)
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
-	if errors.Is(err, fs.ErrExist) { // another ros-local made it just now
+	if errors.Is(err, fs.ErrExist) { // another ros-local is making it now: wait for it to be written
+		for i := 0; i < 40; i++ {
+			if b, err := readSmallFile(p, 256); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
+				return strings.TrimSpace(string(b)), nil
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		return r.dbPassword(ctx, name)
 	}
 	if err != nil {
@@ -310,6 +318,7 @@ func installThenStart(m AppManifest) string {
 // startServices makes the app's network and starts the services it asked for (creating them the first time); it
 // returns the environment the app gets for them, NAME=VALUE (passed to docker by name, never on its command line).
 func (r *runnerCmd) startServices(ctx context.Context, name string, services []string) ([]string, error) {
+	r.dropUnlisted(ctx, name, services)
 	if len(services) == 0 {
 		if _, err := r.docker(ctx, nil, "network", "create", SharedAppsNetwork); err != nil &&
 			!strings.Contains(err.Error(), "already exists") {
@@ -389,12 +398,36 @@ func (r *runnerCmd) waitPostgres(ctx context.Context, c string) error {
 	}
 }
 
+// dropUnlisted removes service containers the app no longer asks for (their data stays), and its own network when it
+// asks for none: Docker has room for only a few dozen networks.
+func (r *runnerCmd) dropUnlisted(ctx context.Context, name string, services []string) {
+	want := map[string]bool{}
+	for _, s := range services {
+		want[s] = true
+	}
+	for svc := range appServices {
+		if !want[svc] && r.isOurs(ctx, name, svc) {
+			_, _ = r.docker(ctx, nil, "rm", "-f", serviceContainer(name, svc))
+		}
+	}
+	if len(services) == 0 {
+		if out, err := r.docker(ctx, nil, "network", "inspect", "--format", `{{index .Labels "ros.app"}}`, appNetwork(name)); err == nil &&
+			strings.TrimSpace(out) == name {
+			_, _ = r.docker(ctx, nil, "network", "rm", appNetwork(name))
+		}
+	}
+}
+
+func (r *runnerCmd) isOurs(ctx context.Context, name, svc string) bool {
+	out, err := r.docker(ctx, nil, "inspect", "--format",
+		`{{index .Config.Labels "ros.app"}}|{{index .Config.Labels "ros.app.service"}}`, serviceContainer(name, svc))
+	return err == nil && strings.TrimSpace(out) == name+"|"+svc
+}
+
 // stopServices stops (or removes) the app's service containers; removing also drops its network.
 func (r *runnerCmd) stopServices(ctx context.Context, name string, remove bool) {
 	for svc := range appServices {
-		out, err := r.docker(ctx, nil, "inspect", "--format",
-			`{{index .Config.Labels "ros.app"}}|{{index .Config.Labels "ros.app.service"}}`, serviceContainer(name, svc))
-		if err != nil || strings.TrimSpace(out) != name+"|"+svc {
+		if !r.isOurs(ctx, name, svc) {
 			continue // none, or not this app's
 		}
 		if remove {
@@ -434,11 +467,13 @@ func (r *runnerCmd) appEnv(dir, name string, args []string) int {
 	if err != nil {
 		m = AppManifest{Name: name} // still list or clear what is kept
 	}
-	unlock, err := lockState(name)
-	if err != nil {
-		return r.fail("secrets_unwritable", err.Error())
+	if len(args) >= 2 && (args[0] == "set" || args[0] == "unset") { // a look changes nothing: no lock, no folder
+		unlock, err := lockState(name)
+		if err != nil {
+			return r.fail("secrets_unwritable", err.Error())
+		}
+		defer unlock()
 	}
-	defer unlock()
 	vals, err := readSecrets(name)
 	if err != nil {
 		return r.fail("secrets_unreadable", err.Error())
