@@ -1,6 +1,6 @@
 ---
 name: ros-usage
-description: How to use ROS (the team's agent platform) from this session — its recalled memory, the ros MCP tools (recall_memory, remember, ask_team_memory, recall_knowledge, search_knowledge_base, search_past_runs, and list_agents_and_workflows / run to use the team's agents and workflows) and the synced ros-* skills. Use when the user mentions ROS, team or project memory, past runs, a team agent or workflow they want run, or asks you to remember something for later.
+description: How to use ROS (the team's agent platform) from this session — its recalled memory, the ros MCP tools (recall_memory, remember, ask_team_memory, recall_knowledge, search_knowledge_base, search_past_runs, and list_agents_and_workflows / run to use the team's agents and workflows) and the synced ros-* skills. Use when the user mentions ROS, team or project memory, past runs, a team agent or workflow they want run, apps ROS built on this Mac (in ~/ros-apps: start, stop, logs, settings), or asks you to remember something for later.
 ---
 
 # Using ROS in a local session
@@ -69,6 +69,33 @@ Guidelines:
   customer data.
 - **Prefer ROS over guessing.** Before re-deriving a team convention, check `recall_memory` or
   `ask_team_memory`.
+
+## Apps ROS built on this Mac
+
+Runs placed on this Mac can build apps. Each lives in `~/ros-apps/<name>/` (described by its `ros-app.json`) and runs
+in Docker on `127.0.0.1`, with its own Postgres or Redis when it asks for them. The ROS desktop app usually starts
+and stops them; when the user asks you to, use `ros-local app` in the shell:
+
+| Command | Does |
+|---|---|
+| `ros-local app list` | Every app, whether it runs and its address (`--json` for details: services, settings not yet set). |
+| `ros-local app up <name>` | Starts or restarts it, picking up changes. It prints the address: the port can differ from the app's own when that one is taken. |
+| `ros-local app down <name>` | Stops it and its database/cache (their data is kept). |
+| `ros-local app logs <name>` | Its last output: read this first when an app doesn't answer. |
+| `ros-local app env <name>` | Its settings: names and whether each is set. Values are never shown. |
+| `ros-local app remove <name>` | Removes its containers; the folder and its data stay. |
+
+- **Never handle a setting's value.** Don't ask the user to paste a key into this chat, and never put one on a
+  command line or in a file. Tell them to set it in the ROS desktop app (This Mac → the app's **Settings**), or in
+  their own Terminal: copy the value, then `pbpaste | ros-local app env <name> set KEY`. Then `ros-local app up
+  <name>` to use it. Clearing one (`ros-local app env <name> unset KEY`) you may run.
+- **Ask before `ros-local app remove <name> --data`.** It deletes the app's database, cache and settings for good.
+- **Changing an app's code** is fine like any folder the user points you to; `ros-local app up <name>` afterwards
+  restarts it. Its history is in its own git (ROS commits after each run). Keep `ros-app.json` valid: `name` matches
+  the folder, `port`, `start`, optional `install` with `deps` (the folder install fills, e.g. `node_modules`),
+  `services` (`postgres`, `redis`) and `env` (setting names).
+- These commands need Docker running. `ros-local app` is in ros-local 0.6.0 and later; settings and services in 0.7.0
+  (`ros-local version`).
 
 ## When ROS isn't available
 
